@@ -334,7 +334,7 @@ def refresh_access_token(client: dict[str, str], tok: dict[str, Any]) -> dict[st
     return tok
 
 
-def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
+def access_token_for(alias: str, client: dict[str, str] | None = None, save: bool = True) -> str:
     tok = load_token(alias)
     if tok.get("access_token") and float(tok.get("expiry") or 0) > time.time() + 60:
         return tok["access_token"]
@@ -342,7 +342,8 @@ def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
         raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
     client = client or load_client(None)
     tok = refresh_access_token(client, tok)
-    save_token(alias, tok)
+    if save:
+        save_token(alias, tok)
     return tok["access_token"]
 
 
@@ -1082,8 +1083,12 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_credential(alias: str) -> tuple[bool, str]:
-    """Make a real read-only call to prove the stored credential still works."""
+def _check_credential(alias: str, save: bool = True) -> tuple[bool, str]:
+    """Make a real read-only call to prove the stored credential still works.
+
+    `save=False` keeps the probe side-effect free: a refreshed access token is
+    used in memory but never written back (used by `doctor --check`).
+    """
     provider = account_provider(alias)
     try:
         if provider == PROVIDER_IMAP:
@@ -1098,7 +1103,7 @@ def _check_credential(alias: str) -> tuple[bool, str]:
                 except Exception:
                     pass
             return True, "อ่าน All Mail ได้"
-        access_token_for(alias)
+        access_token_for(alias, save=save)
         return True, "token ใช้งานได้"
     except CliError as exc:
         return False, str(exc)

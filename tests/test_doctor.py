@@ -53,6 +53,17 @@ class DoctorFixture(unittest.TestCase):
         )
         self.env.start()
         self.addCleanup(self.env.stop)
+        # Keep cli's module constants in step with the env-driven doctor paths.
+        for attr, value in (
+            ("CONFIG_DIR", self.cfg),
+            ("TOKENS_DIR", self.tokens),
+            ("ACCOUNTS_FILE", self.accounts),
+            ("DEFAULT_CLIENT", self.client),
+            ("PENDING_DIR", self.cfg / "pending"),
+        ):
+            patcher = mock.patch.object(cli, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.addCleanup(self._tmp.cleanup)
 
     # -- fixtures ---------------------------------------------------------
@@ -314,3 +325,105 @@ class OutputTests(DoctorFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DoctorHardeningTests(DoctorFixture):
+    """Regression tests for the doctor QA round (D1–D6)."""
+
+    def test_check_probe_passes_save_false(self):
+        self.healthy()
+        seen = []
+
+        def spy(alias, save=True):
+            seen.append(save)
+            return True, "ok"
+
+        with mock.patch.object(cli, "_check_credential", side_effect=spy):
+            report = self.run_checks(check=True)
+        self.assertEqual(seen, [False])
+        self.assertTrue(report["healthy"])
+
+    def test_access_token_save_false_does_not_rewrite_the_token(self):
+        self.healthy()
+        path = self.tokens / "oatrice.json"
+        path.write_text(
+            json.dumps({"refresh_token": "R", "expiry": 0}), encoding="utf-8"
+        )
+        _mode(path, 0o600)
+        before = path.read_bytes()
+        fresh = {"access_token": "new-access", "expires_in": 3600}
+        with mock.patch.object(cli, "_post_token", return_value=fresh):
+            token = cli.access_token_for("oatrice", save=False)
+        self.assertEqual(token, "new-access")
+        self.assertEqual(path.read_bytes(), before)
+        with mock.patch.object(cli, "_post_token", return_value=fresh):
+            cli.access_token_for("oatrice", save=True)
+        self.assertIn("new-access", json.loads(path.read_text(encoding="utf-8"))["access_token"])
+
+    def test_broken_client_json_fails(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_token()
+        _write(self.client, "{not json")
+        self.assertEqual(self.find(self.run_checks(), "client")["status"], "fail")
+
+    def test_client_without_client_id_or_secret_fails(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_token()
+        _write(self.client, json.dumps({"installed": {}}))
+        check = self.find(self.run_checks(), "client")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("client_id", check["remedy"])
+
+    def test_web_client_is_rejected(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_token()
+        _write(
+            self.client,
+            json.dumps({"web": {"client_id": "i", "client_secret": "s"}}),
+        )
+        self.assertEqual(self.find(self.run_checks(), "client")["status"], "fail")
+
+    def test_database_without_index_tables_fails(self):
+        self.healthy()
+        self.db = self.data / "mail.sqlite"
+        self.db.unlink()
+        conn = sqlite3.connect(self.db)
+        conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        conn.commit()
+        conn.close()
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("messages", check["detail"])
+
+    def test_photo_db_without_media_table_fails(self):
+        self.healthy()
+        photos_db = self.data / "photos.sqlite"
+        conn = sqlite3.connect(photos_db)
+        conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self.find(self.run_checks(), "sqlite:photos")["status"], "fail")
+
+    def test_config_and_tokens_dir_modes_are_checked(self):
+        self.healthy()
+        _mode(self.cfg, 0o755)
+        self.assertEqual(self.find(self.run_checks(), "config-dir")["status"], "fail")
+        _mode(self.cfg, 0o700)
+        _mode(self.tokens, 0o755)
+        self.assertEqual(self.find(self.run_checks(), "tokens-dir")["status"], "fail")
+
+    def test_raw_provider_value_is_not_echoed(self):
+        secret = "SUPER-SECRET-PROVIDER-VALUE"
+        self.write_registry({"oatrice": {"provider": secret}})
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(["doctor", "--json"])
+        self.assertNotIn(secret, out.getvalue())
+
+    def test_invalid_token_filename_is_reported(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_token()
+        _write(self.tokens / "BadAlias.json", json.dumps({"refresh_token": TOKEN_SECRET}))
+        report = self.run_checks()
+        self.assertEqual(self.find(report, "alias", "BadAlias")["status"], "fail")
+        self.assertFalse(any(c.get("account") == "BadAlias" and c["status"] == "ok" for c in report["checks"]))

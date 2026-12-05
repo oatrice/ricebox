@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 55 tests
+python3 -m unittest discover -s tests -v     # 65 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
@@ -225,9 +225,10 @@ google-multi doctor --json             # สำหรับ agent
 google-multi doctor --check            # ตรวจ Gmail จริงแบบ read-only (OAuth/IMAP)
 ```
 
-ตรวจ: ทะเบียน alias/provider · ไฟล์ credential และ mode 600 · OAuth client ·
-SQLite `PRAGMA integrity_check` ของ mail/photo index · สิทธิ์ data dir · พื้นที่
-ดิสก์ · (เฉพาะ `--check`) การเรียก Gmail แบบอ่านเท่านั้น
+ตรวจ: ทะเบียน alias/provider · ไฟล์ credential และ mode 600 · OAuth client
+(ต้อง parse ได้และมี client_id/client_secret) · ตารางที่จำเป็นของ mail/photo
+index + `PRAGMA integrity_check` · สิทธิ์ config/tokens/data dir (700) · พื้นที่ดิสก์
+· (เฉพาะ `--check`) การเรียก Gmail แบบอ่านเท่านั้น และไม่เขียน token ทับ
 
 แต่ละรายการคืน `ok` / `warn` / `fail` พร้อม remedy หนึ่งบรรทัด; exit `0` เมื่อ
 ไม่มี fail, `1` เมื่อมี fail, `2` เมื่อ argument ผิด. Output ไม่มี token,

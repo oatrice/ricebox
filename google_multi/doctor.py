@@ -162,7 +162,7 @@ def _check_entry(alias: str, entry: dict[str, Any]) -> list[dict[str, Any]]:
             _result(
                 "provider",
                 FAIL,
-                f"provider ไม่รู้จัก: {provider}",
+                "provider ไม่รู้จัก (ไม่แสดงค่าเพื่อกันข้อมูลลับหลุดในรายงาน)",
                 "แก้เป็น gmail-oauth หรือ gmail-imap (หรือลบ entry ถ้าเลิกใช้)",
                 account=alias,
             )
@@ -279,14 +279,39 @@ def _check_client(paths: Paths, accounts: dict[str, dict[str, Any]]) -> dict[str
             f"client secret permission {oct(mode)} ไม่ใช่ 600 — {path}",
             f"chmod 600 '{path}'",
         )
-    return _result("client", OK, f"client secret mode 600 — {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return _result(
+            "client",
+            FAIL,
+            f"client secret JSON อ่านไม่ได้ — {path}",
+            "ดาวน์โหลด Desktop OAuth client JSON ใหม่จาก Google Cloud แล้ววางทับ",
+        )
+    if not isinstance(raw, dict):
+        return _result("client", FAIL, f"client secret ไม่ใช่ JSON object — {path}", "วางไฟล์ Desktop client ใหม่")
+    if isinstance(raw.get("web"), dict):
+        return _result(
+            "client", FAIL, f"client secret เป็น Web application client — {path}", "สร้าง OAuth client ประเภท Desktop app"
+        )
+    block = raw.get("installed") if isinstance(raw.get("installed"), dict) else raw
+    if not (block.get("client_id") and block.get("client_secret")):
+        return _result(
+            "client",
+            FAIL,
+            f"client secret ไม่มี client_id/client_secret — {path}",
+            "ดาวน์โหลด Desktop OAuth client JSON ใหม่ (ต้องมีทั้ง client_id และ client_secret)",
+        )
+    return _result("client", OK, f"client secret mode 600 และมี client_id/client_secret — {path}")
 
 
 # --------------------------------------------------------------------------
 # databases and disk
 
 
-def _check_sqlite(path: Path, label: str, rebuild: str) -> dict[str, Any]:
+def _check_sqlite(
+    path: Path, label: str, rebuild: str, required: tuple[str, ...] = ()
+) -> dict[str, Any]:
     check_id = f"sqlite:{label}"
     if not path.exists():
         return _result(
@@ -300,6 +325,10 @@ def _check_sqlite(path: Path, label: str, rebuild: str) -> dict[str, Any]:
         conn = sqlite3.connect(uri, uri=True)
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
+            tables = {
+                str(r[0])
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+            }
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
@@ -317,7 +346,15 @@ def _check_sqlite(path: Path, label: str, rebuild: str) -> dict[str, Any]:
             f"integrity_check: {result[:200]} — {path}",
             f"ปิดโปรเซสที่ใช้ DB แล้วลบไฟล์นี้ทำ index rebuild: {path} (DB เป็น cache)",
         )
-    return _result(check_id, OK, f"integrity_check ok — {path}")
+    missing = [name for name in required if name not in tables]
+    if missing:
+        return _result(
+            check_id,
+            FAIL,
+            f"ไม่พบตาราง {', '.join(missing)} — {path}",
+            f"ลบไฟล์นี้แล้วทำ index rebuild: {path} (DB เป็น cache, เมล/รูปจริงไม่หาย)",
+        )
+    return _result(check_id, OK, f"integrity_check ok, ตารางครบ — {path}")
 
 
 def _existing_parent(path: Path) -> Path:
@@ -376,6 +413,20 @@ def _check_data_dir(paths: Paths) -> list[dict[str, Any]]:
 # assembly
 
 
+def _check_dir_mode(path: Path, check_id: str, label: str) -> dict[str, Any]:
+    if not path.exists():
+        return _result(check_id, WARN, f"ยังไม่มี {label} ({path})", f"mkdir -p '{path}' && chmod 700 '{path}'")
+    try:
+        mode = _file_mode(path)
+    except OSError as exc:
+        return _result(check_id, FAIL, f"อ่าน permission ไม่ได้: {exc.strerror} — {path}", f"ตรวจสิทธิ์: {path}")
+    if mode & 0o077:
+        return _result(
+            check_id, FAIL, f"{label} เปิดให้ group/other เข้าถึงได้ ({oct(mode)}) — {path}", f"chmod 700 '{path}'"
+        )
+    return _result(check_id, OK, f"permission {oct(mode)} — {path}")
+
+
 def _selected(
     account: str,
     registry: dict[str, dict[str, Any]],
@@ -386,11 +437,23 @@ def _selected(
         if paths.tokens_dir.exists()
         else []
     )
-    configured = sorted(set(registry) | set(on_disk))
+    checks = [
+        _result(
+            "alias",
+            FAIL,
+            "ชื่อไฟล์ token ไม่ตรงกติกา alias (a-z, 0-9, . _ -)",
+            "เปลี่ยนชื่อไฟล์ให้เป็น <alias>.json ที่ถูกต้อง หรือย้ายออก",
+            account=stem,
+        )
+        for stem in on_disk
+        if not cli.ALIAS_RE.match(stem)
+    ]
+    valid_on_disk = [stem for stem in on_disk if cli.ALIAS_RE.match(stem)]
+    configured = sorted(set(registry) | set(valid_on_disk))
     if account == "all":
-        return configured, []
+        return configured, checks
     if account not in configured:
-        return [], [
+        return [], checks + [
             _result(
                 "account",
                 FAIL,
@@ -399,11 +462,12 @@ def _selected(
                 account=account,
             )
         ]
-    return [account], []
+    return [account], checks
 
 
 def _probe_default(alias: str) -> tuple[bool, str]:
-    return cli._check_credential(alias)
+    # save=False: --check must not rewrite tokens/<alias>.json.
+    return cli._check_credential(alias, save=False)
 
 
 def _safe_probe(probe: Probe, alias: str) -> tuple[bool, str]:
@@ -437,9 +501,25 @@ def run_checks(
 
     selected_registry = {a: registry.get(a, {}) for a in selected}
     checks.append(_check_client(paths, selected_registry))
+    checks.append(_check_dir_mode(paths.config_dir, "config-dir", "config dir"))
+    checks.append(_check_dir_mode(paths.tokens_dir, "tokens-dir", "tokens dir"))
 
-    checks.append(_check_sqlite(paths.mail_db, "mail", "รัน index sync --account all เพื่อสร้าง index"))
-    checks.append(_check_sqlite(paths.photos_db, "photos", "รัน photos index --account <alias> --source <dir>"))
+    checks.append(
+        _check_sqlite(
+            paths.mail_db,
+            "mail",
+            "รัน index sync --account all เพื่อสร้าง index",
+            required=("messages", "messages_fts", "attachments"),
+        )
+    )
+    checks.append(
+        _check_sqlite(
+            paths.photos_db,
+            "photos",
+            "รัน photos index --account <alias> --source <dir>",
+            required=("media",),
+        )
+    )
     checks.extend(_check_data_dir(paths))
 
     if check:
