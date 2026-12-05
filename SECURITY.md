@@ -15,6 +15,12 @@ directory as sensitive.
   are never printed. Errors quote Google's error code only.
 - **Per-account files:** one token file per alias under
   `~/.config/google-multi-agent/tokens/`, directory `700`, file `600`.
+- **Permissions fail closed:** a token, OAuth client, or app-password file that
+  is readable by group/other is refused with a `chmod 600` remedy, not merely
+  warned about. `auth status` still lists it (status `insecure`) so it can be fixed.
+- **Private databases:** the mail/photo SQLite files are created `600` inside a
+  `700` directory, and `PRAGMA secure_delete=ON` is set so deleted rows are
+  zeroed. `forget --vacuum` also rewrites the file to drop free-page remnants.
 - **Registry stores paths, not secrets:** `accounts.json` holds the email and the
   path of the app-password file; the password itself stays in its own `600` file.
 - **Photos are indexed, not copied:** `photos index` records paths and metadata in
@@ -41,6 +47,11 @@ Prefer OAuth when a desktop browser is available. The app-password path exists
 for phone-only onboarding and should be revoked when no longer needed.
 
 ## Untrusted input
+
+The MCP server caps `get_email` bodies at 48k characters, wraps them in
+`<<<UNTRUSTED_EMAIL_CONTENT>>> … <<<END_UNTRUSTED_EMAIL_CONTENT>>>`, marks every
+result `content_trust: untrusted`, sanitises attachment filenames, and never
+returns credential paths. Tool descriptions tell the model the content is data.
 
 Mail bodies, photo sidecars, EXIF blocks, and Takeout archives are untrusted.
 The parsers are bounds-checked and return empty metadata on malformed input; they

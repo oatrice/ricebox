@@ -152,6 +152,13 @@ id.
 index stores headers and snippet. Thai queries fall back to a substring match
 because FTS5 tokenisation does not split Thai text.
 
+## Credential permissions and retention
+
+A token, OAuth client, or app-password file that is readable by group/other is
+refused with a `chmod 600` remedy; `auth status` still lists it as `insecure` so
+you can fix it. `index forget --vacuum` / `photos forget --vacuum` compact the
+SQLite file after deleting rows, so the removed text does not linger in free pages.
+
 ## MCP server (optional)
 
 MCP clients can use the same read-only backend without shell glue.

@@ -24,6 +24,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import stat
 import sys
 import time
@@ -112,6 +113,18 @@ def _mode_ok(path: Path) -> bool:
         return False
 
 
+def _require_private(path: Path, label: str) -> None:
+    """Fail closed when a secret file is readable by group or other."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    if mode & 0o077:
+        raise CliError(
+            f"{label} สิทธิ์หลวม (mode {oct(mode)}) — ปฏิเสธการอ่านเพื่อความปลอดภัย: chmod 600 {path}"
+        )
+
+
 def _check_alias(alias: str) -> str:
     if alias == "all":
         return alias
@@ -132,13 +145,8 @@ def load_client(path: str | None) -> dict[str, str]:
             "สร้าง Desktop OAuth client ใน Google Cloud แล้ววางไฟล์ JSON ที่ path นี้ "
             "หรือส่ง path ด้วย --client-secret"
         )
+    _require_private(candidate, "OAuth client")
     raw = _read_json(candidate)
-    try:
-        mode = stat.S_IMODE(candidate.stat().st_mode)
-        if mode & 0o077:
-            print(f"คำเตือน: {candidate} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
-    except OSError:
-        pass
     block = raw.get("installed") or raw.get("web") or raw
     client_id = block.get("client_id")
     client_secret = block.get("client_secret")
@@ -157,6 +165,7 @@ def load_token(alias: str) -> dict[str, Any]:
     path = token_path(alias)
     if not path.exists():
         raise CliError(f"ยังไม่ได้ login บัญชี '{alias}' — รัน: google-multi auth login --account {alias}")
+    _require_private(path, f"token ของ '{alias}'")
     tok = _read_json(path)
     if not tok.get("refresh_token") and not tok.get("access_token"):
         raise CliError(f"token ของ '{alias}' ไม่สมบูรณ์ — login ใหม่")
@@ -334,7 +343,7 @@ def refresh_access_token(client: dict[str, str], tok: dict[str, Any]) -> dict[st
     return tok
 
 
-def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
+def access_token_for(alias: str, client: dict[str, str] | None = None, save: bool = True) -> str:
     tok = load_token(alias)
     if tok.get("access_token") and float(tok.get("expiry") or 0) > time.time() + 60:
         return tok["access_token"]
@@ -342,7 +351,8 @@ def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
         raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
     client = client or load_client(None)
     tok = refresh_access_token(client, tok)
-    save_token(alias, tok)
+    if save:
+        save_token(alias, tok)
     return tok["access_token"]
 
 
@@ -580,12 +590,7 @@ def _imap_password(entry: dict[str, Any]) -> str:
     path = Path(str(entry.get("passwordFile", ""))).expanduser()
     if not path.exists():
         raise CliError(f"ไม่พบไฟล์ app password: {path} — ขอรหัสใหม่หรือ auth app-password ใหม่")
-    try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            print(f"คำเตือน: {path} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
-    except OSError:
-        pass
+    _require_private(path, "ไฟล์ app password")
     value = path.read_text(encoding="utf-8").strip()
     if not value:
         raise CliError(f"ไฟล์ app password ว่าง: {path}")
@@ -903,6 +908,12 @@ EMAIL_BACKENDS = {
 }
 
 
+def _require_configured(alias: str) -> None:
+    """A read command on an unknown alias must say so, not blame the client file."""
+    if alias not in configured_aliases():
+        raise CliError(f"ยังไม่ได้ตั้งค่าบัญชี '{alias}' — รัน auth login --account {alias} ก่อน")
+
+
 def email_backend(alias: str) -> dict[str, Any]:
     provider = account_provider(alias)
     if provider not in EMAIL_BACKENDS:
@@ -1082,8 +1093,12 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
     return 0
 
 
-def _check_credential(alias: str) -> tuple[bool, str]:
-    """Make a real read-only call to prove the stored credential still works."""
+def _check_credential(alias: str, save: bool = True) -> tuple[bool, str]:
+    """Make a real read-only call to prove the stored credential still works.
+
+    `save=False` keeps the probe side-effect free: a refreshed access token is
+    used in memory but never written back (used by `doctor --check`).
+    """
     provider = account_provider(alias)
     try:
         if provider == PROVIDER_IMAP:
@@ -1098,7 +1113,7 @@ def _check_credential(alias: str) -> tuple[bool, str]:
                 except Exception:
                     pass
             return True, "อ่าน All Mail ได้"
-        access_token_for(alias)
+        access_token_for(alias, save=save)
         return True, "token ใช้งานได้"
     except CliError as exc:
         return False, str(exc)
@@ -1117,7 +1132,9 @@ def cmd_auth_status(args: argparse.Namespace) -> int:
                     "account": alias,
                     "email": entry.get("email", ""),
                     "provider": provider,
-                    "status": "ready" if pw.exists() else "missing-password",
+                    "status": (
+                        "insecure" if pw.exists() and not _mode_ok(pw) else ("ready" if pw.exists() else "missing-password")
+                    ),
                     "credential": str(pw),
                     "mode": oct(stat.S_IMODE(pw.stat().st_mode)) if pw.exists() else "",
                     "private": _mode_ok(pw) if pw.exists() else False,
@@ -1137,7 +1154,23 @@ def cmd_auth_status(args: argparse.Namespace) -> int:
                     }
                 )
                 continue
-            tok = load_token(alias)
+            try:
+                tok = load_token(alias)
+            except CliError as exc:
+                # Status must still render when a token file is unsafe to read.
+                rows.append(
+                    {
+                        "account": alias,
+                        "email": entry.get("email", ""),
+                        "provider": provider,
+                        "status": "insecure",
+                        "credential": str(path),
+                        "mode": oct(stat.S_IMODE(path.stat().st_mode)),
+                        "private": False,
+                        "detail": str(exc),
+                    }
+                )
+                continue
             expiry = float(tok.get("expiry") or 0)
             rows.append(
                 {
@@ -1215,14 +1248,23 @@ def cmd_gmail_search(args: argparse.Namespace) -> int:
     aliases = resolve_accounts(args.account)
     if getattr(args, "local", False):
         accounts = None if args.account == "all" else aliases
-        conn = mailindex.connect(args.db)
+        conn = mailindex.connect(args.db, create=False)
         try:
             rows = mailindex.search(conn, accounts, args.query, args.max)
         finally:
             conn.close()
+        ignored = mailindex.unsupported_operators(args.query)
+        if ignored:
+            print(
+                "คำเตือน: index ในเครื่องไม่รองรับ operator: "
+                + ", ".join(ignored)
+                + " (ใช้การค้นแบบ remote ถ้าต้องการ)",
+                file=sys.stderr,
+            )
     else:
         rows: list[dict[str, Any]] = []
         for alias in aliases:
+            _require_configured(alias)
             backend = email_backend(alias)
             rows.extend(backend["search"](alias, args.query, args.max))
         rows.sort(key=lambda r: r.get("date", ""), reverse=True)
@@ -1244,6 +1286,7 @@ def _find_in_all(account: str, fn) -> Any:
     aliases = resolve_accounts(account)
     last_error: CliError | None = None
     for alias in aliases:
+        _require_configured(alias)
         try:
             return fn(alias)
         except CliError as exc:
@@ -1309,7 +1352,7 @@ def cmd_index_sync(args: argparse.Namespace) -> int:
 
 def cmd_index_status(args: argparse.Namespace) -> int:
     accounts = None if args.account == "all" else [_check_alias(args.account)]
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False)
     try:
         data = mailindex.stats(conn, accounts)
     finally:
@@ -1328,7 +1371,7 @@ def cmd_index_status(args: argparse.Namespace) -> int:
 
 def cmd_index_attachments(args: argparse.Namespace) -> int:
     accounts = None if args.account == "all" else [_check_alias(args.account)]
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False)
     try:
         rows = mailindex.search_attachments(conn, accounts, name=args.name, mime=args.mime, limit=args.limit)
     finally:
@@ -1349,9 +1392,9 @@ def cmd_index_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("index forget ต้องระบุ alias เดียว")
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False)
     try:
-        removed = mailindex.forget(conn, alias)
+        removed = mailindex.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:
         conn.close()
     print(f"ลบ index ของ '{alias}' แล้ว {removed} ข้อความ (เมลจริงไม่ถูกแตะ)")
@@ -1389,7 +1432,7 @@ def cmd_photos_index(args: argparse.Namespace) -> int:
 
 def cmd_photos_search(args: argparse.Namespace) -> int:
     accounts = _photo_accounts(args.account)
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False)
     try:
         rows = photos.search(
             conn,
@@ -1423,7 +1466,7 @@ def cmd_photos_search(args: argparse.Namespace) -> int:
 
 def cmd_photos_stats(args: argparse.Namespace) -> int:
     accounts = _photo_accounts(args.account)
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False)
     try:
         data = photos.stats(conn, accounts)
     finally:
@@ -1447,9 +1490,9 @@ def cmd_photos_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("forget ต้องระบุ alias เดียว")
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False)
     try:
-        removed = photos.forget(conn, alias)
+        removed = photos.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:
         conn.close()
     print(f"ลบ index ของ '{alias}' แล้ว {removed} แถว (ไฟล์รูปไม่ถูกแตะ)")
@@ -1562,6 +1605,7 @@ def build_parser() -> argparse.ArgumentParser:
     iforget = isub.add_parser("forget", help="ลบ index ของบัญชี")
     iforget.add_argument("--account", required=True)
     iforget.add_argument("--db")
+    iforget.add_argument("--vacuum", action="store_true", help="VACUUM หลังลบ ให้ข้อความเดิมไม่ค้างในไฟล์")
     iforget.set_defaults(func=cmd_index_forget)
 
     photos_p = sub.add_parser("photos", help="Google Photos จาก Takeout export (offline index)")
@@ -1594,6 +1638,7 @@ def build_parser() -> argparse.ArgumentParser:
     pforget = psub.add_parser("forget", help="ลบ index ของบัญชี (ไม่แตะไฟล์รูป)")
     pforget.add_argument("--account", required=True)
     pforget.add_argument("--db")
+    pforget.add_argument("--vacuum", action="store_true", help="VACUUM หลังลบ ให้ข้อมูลเดิมไม่ค้างในไฟล์")
     pforget.set_defaults(func=cmd_photos_forget)
 
     return p
@@ -1605,6 +1650,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

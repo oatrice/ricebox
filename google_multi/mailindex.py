@@ -71,17 +71,72 @@ CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(account, messa
 """
 
 
+SCHEMA_VERSION = 1
+
+
 def default_db() -> Path:
     root = Path(os.environ.get("GOOGLE_MULTI_DATA", Path.home() / ".local" / "share" / "google-multi-agent"))
     return root / "mail.sqlite"
 
 
-def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+class IndexNotFound(FileNotFoundError):
+    """The index file does not exist; a read command must not create it."""
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create missing objects and repair an FTS table that was built empty.
+
+    A database written before the FTS table existed (or one whose FTS table was
+    dropped) has `messages` rows but an empty index, so every search silently
+    returned nothing. Rebuilding is a cache repair: no real mail is touched.
+    """
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    had_fts = _table_exists(conn, "messages_fts")
+    conn.executescript(SCHEMA)
+    messages = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    indexed = conn.execute(
+        "SELECT COUNT(*) FROM messages_fts" if _table_exists(conn, "messages_fts") else "SELECT 0"
+    ).fetchone()[0]
+    if messages and (not had_fts or indexed == 0 or version < SCHEMA_VERSION):
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+        conn.commit()
+    if version != SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.commit()
+
+
+def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
+    """Open the index.
+
+    `create=False` is for read commands: it refuses to create the directory or
+    the database file, so `index status` on a fresh host leaves no file behind.
+    """
     path = Path(db_path).expanduser() if db_path else default_db()
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not path.exists():
+        if not create:
+            raise IndexNotFound(f"ไม่พบ index: {path} — รัน index sync --account all ก่อน")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
-    conn.executescript(SCHEMA)
+    conn.execute("PRAGMA secure_delete=ON")
+    _ensure_schema(conn)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     return conn
 
 
@@ -102,7 +157,9 @@ def upsert_message(conn: sqlite3.Connection, alias: str, row: dict[str, Any], pr
         ON CONFLICT(account, id) DO UPDATE SET
           thread_id=excluded.thread_id, date=excluded.date, from_addr=excluded.from_addr,
           to_addr=excluded.to_addr, subject=excluded.subject, snippet=excluded.snippet,
-          body=excluded.body, mailbox=excluded.mailbox, size=excluded.size,
+          body=CASE WHEN :has_body THEN excluded.body ELSE messages.body END,
+          mailbox=CASE WHEN :has_mailbox THEN excluded.mailbox ELSE messages.mailbox END,
+          size=CASE WHEN :has_size THEN excluded.size ELSE messages.size END,
           provider=excluded.provider, indexed_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
         """,
         {
@@ -118,6 +175,10 @@ def upsert_message(conn: sqlite3.Connection, alias: str, row: dict[str, Any], pr
             "mailbox": str(row.get("mailbox") or ""),
             "size": int(row.get("size") or 0),
             "provider": provider,
+            # A metadata-only sync must not wipe a body/size cached by --full.
+            "has_body": 1 if "body" in row else 0,
+            "has_mailbox": 1 if "mailbox" in row else 0,
+            "has_size": 1 if int(row.get("size") or 0) else 0,
         },
     )
     return not exists
@@ -128,15 +189,18 @@ def replace_attachments(
 ) -> None:
     conn.execute("DELETE FROM attachments WHERE account=? AND message_id=?", (alias, message_id))
     rows = []
-    for item in attachments or []:
+    for index, item in enumerate(attachments or []):
         filename = str(item.get("filename") or "").strip()
         if not filename:
             continue
+        # Two attachments can share a filename and have no part_id; without a
+        # stable per-position suffix the second would overwrite the first.
+        part_id = str(item.get("part_id") or "").strip() or f"{filename}#{index}"
         rows.append(
             (
                 alias,
                 message_id,
-                str(item.get("part_id") or filename),
+                part_id,
                 filename,
                 str(item.get("mime") or ""),
                 int(item.get("size") or 0),
@@ -154,11 +218,31 @@ def replace_attachments(
 _FILTER_RE = re.compile(r'\b(from|to|subject):("[^"]+"|\S+)', re.I)
 _DATE_RE = re.compile(r"\b(after|before):(\d{4}[-/]\d{1,2}[-/]\d{1,2})", re.I)
 _THAI_RE = re.compile(r"[\u0e00-\u0e7f]")
-_OPERATORS = {"OR", "AND", "NOT", "NEAR"}
+# Gmail operators the local index does not implement. Left in the free text they
+# would be searched literally and match nothing, so search() drops them and the
+# CLI can tell the user which ones were ignored.
+_UNSUPPORTED_RE = re.compile(
+    r"\b(is|has|label|in|filename|larger|smaller|newer|older|rfc822msgid|cc|bcc|list):\S*", re.I
+)
+_BOOLEAN = {"OR", "AND", "NOT", "NEAR"}
 
 
 def _quote(value: str) -> str:
+    """A quoted FTS5 string; an inner double quote is escaped by doubling."""
     return '"' + value.replace('"', '""') + '"'
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like(value: str) -> str:
+    return f"%{_escape_like(value)}%"
+
+
+def unsupported_operators(query: str) -> list[str]:
+    """Gmail operators that search() ignores, for the CLI to warn about."""
+    return sorted({m.group(1).lower() for m in _UNSUPPORTED_RE.finditer(query or "")})
 
 
 def parse_query(query: str) -> dict[str, Any]:
@@ -172,26 +256,47 @@ def parse_query(query: str) -> dict[str, Any]:
     for name, value in _DATE_RE.findall(free):
         dates[name.lower()] = value.replace("/", "-")
     free = _DATE_RE.sub(" ", free)
+    free = _UNSUPPORTED_RE.sub(" ", free)
     free = re.sub(r"\s+", " ", free).strip()
 
     return {"filters": filters, "dates": dates, "free": free}
 
 
 def _fts_query(query: str) -> str:
-    parsed = parse_query(query)
-    parts: list[str] = []
-    for name, column in (("from", "from_addr"), ("to", "to_addr"), ("subject", "subject")):
-        value = parsed["filters"].get(name)
-        if value:
-            parts.append(f"{column}:{_quote(value)}")
-    free = parsed["free"]
-    if free:
-        tokens = free.split()
-        if any(token.upper() in _OPERATORS for token in tokens) or '"' in free or "(" in free:
-            parts.append(free)
-        else:
-            parts.extend(_quote(token) for token in tokens)
-    return " ".join(parts)
+    """Free text only, every token quoted: user input is never FTS syntax.
+
+    `a"b`, `(report`, `AND` and friends used to reach FTS5 raw and raise
+    OperationalError. Here they become literal terms (or are dropped), so a
+    query can only ever match text, never break the statement.
+    """
+    free = parse_query(query)["free"]
+    tokens = [token for token in free.split() if token and token.upper() not in _BOOLEAN]
+    return " AND ".join(_quote(token) for token in tokens)
+
+
+def _free_text_clause(free: str, thai: bool) -> tuple[str, list[Any], bool]:
+    """Return (sql, params, uses_fts) for the free-text part of a query."""
+    if not free:
+        return "", [], False
+    if thai:
+        # Thai has no word spaces and FTS5 does not tokenise it, so each
+        # whitespace-separated word is an AND-ed substring match instead of one
+        # phrase; "ประชุม วาระ" now finds text that contains both words.
+        parts: list[str] = []
+        params: list[Any] = []
+        for token in free.split():
+            like = _like(token)
+            parts.append(
+                "(m.subject LIKE ? ESCAPE '\\' OR m.snippet LIKE ? ESCAPE '\\' "
+                "OR m.body LIKE ? ESCAPE '\\' OR m.from_addr LIKE ? ESCAPE '\\' "
+                "OR m.to_addr LIKE ? ESCAPE '\\')"
+            )
+            params.extend([like] * 5)
+        return " AND ".join(parts), params, False
+    fts = _fts_query(free)
+    if not fts:
+        return "", [], False
+    return "messages_fts MATCH ?", [fts], True
 
 
 def search(
@@ -203,19 +308,22 @@ def search(
     parsed = parse_query(query)
     free = parsed["free"]
     thai = bool(_THAI_RE.search(free))
-    fts = "" if thai else _fts_query(query)
+    free_sql, free_params, use_fts = _free_text_clause(free, thai)
+    if free and not free_sql:
+        # Only operators/quotes were supplied: nothing to search for.
+        return []
 
     where: list[str] = []
     params: list[Any] = []
-    if fts:
-        where.append("messages_fts MATCH ?")
-        params.append(fts)
-    if thai and free:
-        like = f"%{free}%"
-        where.append(
-            "(m.subject LIKE ? OR m.snippet LIKE ? OR m.body LIKE ? OR m.from_addr LIKE ? OR m.to_addr LIKE ?)"
-        )
-        params.extend([like] * 5)
+    if free_sql:
+        where.append(free_sql)
+        params.extend(free_params)
+    # Field filters apply on every path; the Thai LIKE path used to drop them.
+    for name, column in (("from", "m.from_addr"), ("to", "m.to_addr"), ("subject", "m.subject")):
+        value = parsed["filters"].get(name)
+        if value:
+            where.append(f"{column} LIKE ? ESCAPE '\\'")
+            params.append(_like(value))
     if parsed["dates"].get("after"):
         where.append("m.date >= ?")
         params.append(parsed["dates"]["after"])
@@ -229,11 +337,15 @@ def search(
     if not where:
         where.append("1=1")
 
-    join = " JOIN messages_fts ON messages_fts.rowid = m.rowid" if fts else ""
-    order = "bm25(messages_fts), m.date DESC" if fts else "m.date DESC"
+    join = " JOIN messages_fts ON messages_fts.rowid = m.rowid" if use_fts else ""
+    order = "bm25(messages_fts), m.date DESC" if use_fts else "m.date DESC"
     sql = f"SELECT m.* FROM messages m{join} WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
     params.append(max(1, int(limit)))
-    rows = conn.execute(sql, params).fetchall()
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        # Defence in depth: a malformed FTS expression must read as "no match".
+        return []
     return [
         {
             "account": row["account"],
@@ -271,21 +383,34 @@ def sync_account(
     else:
         rows = cli.gmail_search(alias, remote_query, limit)
 
-    added = updated = 0
+    added = updated = fetch_failed = 0
     for row in rows:
+        data: dict[str, Any] | None = None
         if full:
             try:
-                data = cli.imap_get(alias, row["id"]) if provider == cli.PROVIDER_IMAP else cli.gmail_get(alias, row["id"])
+                data = (
+                    cli.imap_get(alias, row["id"])
+                    if provider == cli.PROVIDER_IMAP
+                    else cli.gmail_get(alias, row["id"])
+                )
             except cli.CliError:
-                data = {}
-            row.update({key: data[key] for key in ("body", "mailbox", "attachments") if key in data})
-            row["size"] = len(data.get("body") or "")
+                # Keep the cached body/size/attachments instead of writing blanks.
+                data = None
+                fetch_failed += 1
+            if data is not None:
+                row.update({key: data[key] for key in ("body", "mailbox", "attachments") if key in data})
+                # The provider size is authoritative; body length is only a fallback.
+                if data.get("size"):
+                    row["size"] = int(data["size"])
+                elif not row.get("size"):
+                    row["size"] = len(data.get("body") or "")
         if upsert_message(conn, alias, row, provider):
             added += 1
         else:
             updated += 1
-        if full and row.get("attachments"):
-            replace_attachments(conn, alias, str(row["id"]), row["attachments"])
+        if full and data is not None:
+            # Replace even when the list is empty, otherwise removed attachments linger.
+            replace_attachments(conn, alias, str(row["id"]), data.get("attachments") or [])
     conn.commit()
     return {
         "account": alias,
@@ -293,6 +418,7 @@ def sync_account(
         "fetched": len(rows),
         "added": added,
         "updated": updated,
+        "fetchFailed": fetch_failed,
         "full": bool(full),
     }
 
@@ -307,11 +433,11 @@ def search_attachments(
     where: list[str] = []
     params: list[Any] = []
     if name:
-        where.append("filename LIKE ?")
-        params.append(f"%{name}%")
+        where.append("filename LIKE ? ESCAPE '\\'")
+        params.append(_like(name))
     if mime:
-        where.append("mime LIKE ?")
-        params.append(f"%{mime}%")
+        where.append("mime LIKE ? ESCAPE '\\'")
+        params.append(_like(mime))
     account_list = list(accounts or [])
     if account_list:
         where.append("account IN (" + ",".join("?" for _ in account_list) + ")")
@@ -361,8 +487,12 @@ def stats(conn: sqlite3.Connection, accounts: Iterable[str] | None = None) -> di
     }
 
 
-def forget(conn: sqlite3.Connection, alias: str) -> int:
+def forget(conn: sqlite3.Connection, alias: str, vacuum: bool = False) -> int:
+    """Delete one account's cache. `vacuum=True` also rewrites the file so the
+    deleted text is not left in free pages (secure_delete zeroes what it can)."""
     conn.execute("DELETE FROM attachments WHERE account=?", (alias,))
     cur = conn.execute("DELETE FROM messages WHERE account=?", (alias,))
     conn.commit()
+    if vacuum:
+        conn.execute("VACUUM")
     return cur.rowcount

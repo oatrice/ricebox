@@ -50,12 +50,29 @@ def default_db() -> Path:
     return root / "photos.sqlite"
 
 
-def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+class IndexNotFound(FileNotFoundError):
+    """The photo index does not exist; a read command must not create it."""
+
+
+def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
+    """Open the photo index; `create=False` never creates a file or directory."""
     path = Path(db_path).expanduser() if db_path else default_db()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        if not create:
+            raise IndexNotFound(f"ไม่พบ photo index: {path} — รัน photos index ก่อน")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA secure_delete=ON")
     conn.executescript(SCHEMA)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
     return conn
 
 
@@ -269,7 +286,10 @@ def stats(conn: sqlite3.Connection, accounts: Iterable[str] | None) -> dict[str,
     return {"accounts": [dict(r) for r in rows], "top_cameras": [dict(r) for r in top]}
 
 
-def forget(conn: sqlite3.Connection, account: str) -> int:
+def forget(conn: sqlite3.Connection, account: str, vacuum: bool = False) -> int:
+    """Delete one account's rows; `vacuum=True` compacts away the deleted text."""
     cur = conn.execute("DELETE FROM media WHERE account=?", (account,))
     conn.commit()
+    if vacuum:
+        conn.execute("VACUUM")
     return cur.rowcount
