@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 26 tests
+python3 -m unittest discover -s tests -v     # 115 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
@@ -219,6 +219,27 @@ through `EMAIL_BACKENDS` in `google_multi/cli.py`. To add a new email provider:
 `--account all`, status, and the CLI surface then work unchanged. Google Photos
 is already source-agnostic: `photos index --source <dir|zip>` accepts any Takeout
 export, so a new Google account needs no code at all — only a new export.
+
+## Health check (`doctor`)
+
+One read-only report instead of five separate commands. Nothing is created or
+moved; only `--check` touches the network.
+
+```bash
+google-multi doctor                    # offline, ทุกบัญชี
+google-multi doctor --account oatrice  # บัญชีเดียว
+google-multi doctor --json             # สำหรับ agent
+google-multi doctor --check            # ตรวจ Gmail จริงแบบ read-only (OAuth/IMAP)
+```
+
+ตรวจ: ทะเบียน alias/provider · ไฟล์ credential และ mode 600 · OAuth client
+(ต้อง parse ได้และมี client_id/client_secret) · ตารางที่จำเป็นของ mail/photo
+index + `PRAGMA integrity_check` · สิทธิ์ config/tokens/data dir (700) · พื้นที่ดิสก์
+· (เฉพาะ `--check`) การเรียก Gmail แบบอ่านเท่านั้น และไม่เขียน token ทับ
+
+แต่ละรายการคืน `ok` / `warn` / `fail` พร้อม remedy หนึ่งบรรทัด; exit `0` เมื่อ
+ไม่มี fail, `1` เมื่อมี fail, `2` เมื่อ argument ผิด. Output ไม่มี token,
+password, หรือ client secret — แสดงแค่ path
 
 ## Where state lives
 
