@@ -339,6 +339,21 @@ def _check_sqlite(
                 str(r[0])
                 for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
             }
+            fts_total = 0
+            fts_docs: int | None = None
+            if label == "mail" and {"messages", "messages_fts"} <= tables:
+                fts_total = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+                try:
+                    # The FTS table is external-content, so COUNT(*) on it reports
+                    # the content rows; fts5vocab reads the actual index instead.
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE temp.fts_doctor USING "
+                        "fts5vocab(main,'messages_fts','row')"
+                    )
+                    fts_docs = int(conn.execute("SELECT COUNT(*) FROM temp.fts_doctor").fetchone()[0])
+                    conn.execute("DROP TABLE temp.fts_doctor")
+                except sqlite3.DatabaseError:
+                    fts_docs = None
         finally:
             conn.close()
     except sqlite3.DatabaseError as exc:
@@ -356,6 +371,21 @@ def _check_sqlite(
             f"integrity_check: {result[:200]} — {path}",
             f"ปิดโปรเซสที่ใช้ DB แล้วลบไฟล์นี้ทำ index rebuild: {path} (DB เป็น cache)",
         )
+    if label == "mail" and fts_total and fts_docs is not None:
+        if fts_docs == 0:
+            return _result(
+                check_id,
+                FAIL,
+                f"messages มี {fts_total} แถว แต่ full-text index ว่าง/desync — {path}",
+                "รัน index rebuild เพื่อสร้าง messages_fts จาก messages ใหม่",
+            )
+        if fts_docs < fts_total:
+            return _result(
+                check_id,
+                WARN,
+                f"full-text index ไม่ครบ ({fts_docs}/{fts_total} แถว) — {path}",
+                "รัน index rebuild เพื่อซ่อม full-text index",
+            )
     missing = [name for name in required if name not in tables]
     if missing:
         return _result(

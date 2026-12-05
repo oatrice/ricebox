@@ -330,6 +330,45 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class FtsSyncTests(DoctorFixture):
+    def seed_messages(self) -> None:
+        conn = mailindex.connect(self.data / "mail.sqlite")
+        try:
+            for i in range(2):
+                mailindex.upsert_message(
+                    conn,
+                    "a",
+                    {"id": f"m{i}", "date": "2026-01-01", "subject": "hello", "body": "hello world", "size": 11},
+                    "gmail-oauth",
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_desynced_fts_is_reported_and_rebuild_repairs_it(self):
+        self.seed_messages()
+        conn = sqlite3.connect(self.data / "mail.sqlite")
+        conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('delete-all')")
+        conn.commit()
+        conn.close()
+
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("index rebuild", check["remedy"])
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = cli.main(["index", "rebuild"])
+        self.assertEqual(code, 0)
+
+        conn = mailindex.connect(self.data / "mail.sqlite")
+        try:
+            self.assertEqual(len(mailindex.search(conn, None, "hello", 10)), 2)
+        finally:
+            conn.close()
+        self.assertEqual(self.find(self.run_checks(), "sqlite:mail")["status"], "ok")
+
+
 class DoctorHardeningTests(DoctorFixture):
     """Regression tests for the doctor QA round (D1–D6)."""
 

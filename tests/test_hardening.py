@@ -430,6 +430,16 @@ class ReadPathTests(Base):
             photos.connect(db, create=False)
         self.assertIn("photos index", str(ctx.exception))
 
+    def test_loose_directory_warning_is_printed_once(self):
+        shared = self.root / "shared2"
+        shared.mkdir(mode=0o755)
+        os.chmod(shared, 0o755)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            for _ in range(3):
+                mailindex.connect(shared / "mail.sqlite").close()
+        self.assertEqual(err.getvalue().count("ไม่เปลี่ยนสิทธิ์"), 1)
+
     def test_existing_user_directory_mode_is_not_changed(self):
         shared = self.root / "shared"
         shared.mkdir(mode=0o750)

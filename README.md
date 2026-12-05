@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 131 tests
+python3 -m unittest discover -s tests -v     # 133 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
@@ -148,6 +148,10 @@ id.
 "$BIN" index forget --account oatrice-dev
 ```
 
+`index rebuild` rebuilds the full-text index from the cached rows when a search
+returns nothing but rows exist (for example after `delete-all` or a manual SQL
+fix); `doctor` reports that state with the same remedy.
+
 `--full` also fetches the body and attachment metadata (slower). Without it the
 index stores headers and snippet. Thai queries fall back to a substring match
 because FTS5 tokenisation does not split Thai text.
@@ -240,7 +244,7 @@ google-multi doctor --check            # ตรวจ Gmail จริงแบ�
 
 ตรวจ: ทะเบียน alias/provider · ไฟล์ credential และ mode 600 · OAuth client
 (ต้อง parse ได้และมี client_id/client_secret) · ตารางที่จำเป็นของ mail/photo
-index + `PRAGMA integrity_check` · สิทธิ์ config/tokens/data dir (700) · พื้นที่ดิสก์
+index + `PRAGMA integrity_check` + FTS/messages sync · สิทธิ์ config/tokens/data dir (700) · พื้นที่ดิสก์
 · (เฉพาะ `--check`) การเรียก Gmail แบบอ่านเท่านั้น และไม่เขียน token ทับ
 
 แต่ละรายการคืน `ok` / `warn` / `fail` พร้อม remedy หนึ่งบรรทัด; exit `0` เมื่อ

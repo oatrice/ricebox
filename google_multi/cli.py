@@ -238,7 +238,12 @@ def save_registry(reg: dict[str, dict[str, Any]]) -> None:
 
 @contextlib.contextmanager
 def _registry_lock():
-    """Serialise registry read-modify-write across processes and threads."""
+    """Serialise registry read-modify-write across processes and threads.
+
+    `accounts.lock` stays on disk after the lock is released on purpose: creating
+    and deleting it every time would race another process opening the same path.
+    It is 600 and holds no lock once this context exits.
+    """
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = CONFIG_DIR / "accounts.lock"
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -1496,6 +1501,17 @@ def cmd_index_attachments(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_index_rebuild(args: argparse.Namespace) -> int:
+    """Rebuild the full-text index from the cached messages (no remote call)."""
+    conn = mailindex.connect(args.db)
+    try:
+        count = mailindex.rebuild_fts(conn)
+    finally:
+        conn.close()
+    print(f"rebuild full-text index จาก {count} ข้อความ — DB: {args.db or mailindex.default_db()}")
+    return 0
+
+
 def cmd_index_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
@@ -1715,6 +1731,10 @@ def build_parser() -> argparse.ArgumentParser:
     iatt.add_argument("--json", action="store_true")
     iatt.add_argument("--db")
     iatt.set_defaults(func=cmd_index_attachments)
+
+    irebuild = isub.add_parser("rebuild", help="สร้าง full-text index ใหม่จาก messages ที่ cache ไว้")
+    irebuild.add_argument("--db")
+    irebuild.set_defaults(func=cmd_index_rebuild)
 
     iforget = isub.add_parser("forget", help="ลบ index ของบัญชี")
     iforget.add_argument("--account", required=True)

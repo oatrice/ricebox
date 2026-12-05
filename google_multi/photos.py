@@ -55,6 +55,21 @@ class IndexNotFound(FileNotFoundError):
     """The photo index does not exist; a read command must not create it."""
 
 
+_WARNED_LOOSE_DIRS: set[str] = set()
+
+
+def _warn_loose_dir(path: Path) -> None:
+    key = str(path)
+    if key in _WARNED_LOOSE_DIRS:
+        return
+    _WARNED_LOOSE_DIRS.add(key)
+    print(
+        f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path} "
+        f"(mode {oct(stat.S_IMODE(path.stat().st_mode))}) — พิจารณา chmod 700",
+        file=sys.stderr,
+    )
+
+
 MEDIA_COLUMNS = (
     "account",
     "source",
@@ -96,11 +111,7 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
         except OSError:
             pass
     elif path.parent.stat().st_mode & 0o077:
-        print(
-            f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path.parent} "
-            f"(mode {oct(stat.S_IMODE(path.parent.stat().st_mode))}) — พิจารณา chmod 700",
-            file=sys.stderr,
-        )
+        _warn_loose_dir(path.parent)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     if not create:

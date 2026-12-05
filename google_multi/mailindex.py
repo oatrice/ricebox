@@ -95,6 +95,20 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
 
 
 REQUIRED_TABLES = ("messages", "messages_fts", "attachments")
+_WARNED_LOOSE_DIRS: set[str] = set()
+
+
+def _warn_loose_dir(path: Path) -> None:
+    """Warn once per directory, not on every read command."""
+    key = str(path)
+    if key in _WARNED_LOOSE_DIRS:
+        return
+    _WARNED_LOOSE_DIRS.add(key)
+    print(
+        f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path} "
+        f"(mode {oct(stat.S_IMODE(path.stat().st_mode))}) — พิจารณา chmod 700",
+        file=sys.stderr,
+    )
 
 
 def _missing_tables(conn: sqlite3.Connection, required: tuple[str, ...]) -> list[str]:
@@ -127,6 +141,18 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def rebuild_fts(conn: sqlite3.Connection) -> int:
+    """Rebuild the external-content FTS index from `messages`; returns row count.
+
+    Needed when the index is empty or desynced after `delete-all`, a manual SQL
+    edit, or a dropped table: COUNT(*) on the FTS table then still reports the
+    content rows, so a rebuild is the only reliable repair.
+    """
+    conn.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+    conn.commit()
+    return int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
+
+
 def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
     """Open the index.
 
@@ -149,11 +175,7 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
         except OSError:
             pass
     elif path.parent.stat().st_mode & 0o077:
-        print(
-            f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path.parent} "
-            f"(mode {oct(stat.S_IMODE(path.parent.stat().st_mode))}) — พิจารณา chmod 700",
-            file=sys.stderr,
-        )
+        _warn_loose_dir(path.parent)
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     if not create:
