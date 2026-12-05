@@ -12,6 +12,7 @@ service-account*.json
 *.sqlite-shm
 *.zip
 takeout/
+.worktrees/
 
 # python
 __pycache__/

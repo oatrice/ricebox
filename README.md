@@ -1,5 +1,9 @@
 # google-multi
 
+> Project name: **ricebox**. The CLI binary and Python package are still
+> `google-multi`; renaming them is a separate change.
+> Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md).
+
 A personal, read-first Google bot for a headless host: one CLI that reads
 **Gmail** and searches a **Google Photos** library across any number of Google
 accounts you own, with per-account isolation and no secrets in the repo.
@@ -19,7 +23,7 @@ Every result row carries the alias that produced it, so an agent can answer
 | --- | --- | --- |
 | Interface | stdlib Python CLI + agent skill | No daemon, no Node, no dependency drift; the agent calls it through the shell |
 | Accounts | alias registry (`accounts.json`) | One file per account, independent login/logout, `--account all` |
-| Gmail | OAuth `gmail.readonly` **or** IMAP + app password | OAuth is truly read-only; IMAP is the only path that onboards from a phone without Cloud Console |
+| Gmail | OAuth `gmail.readonly` (recommended) **or** IMAP + app password (fallback) | One OAuth client serves every account; IMAP remains for one-off bootstrap |
 | Photos | local Takeout index (SQLite) | Google removed full-library read from the Photos API in March 2025; a local index is the only way to search all history |
 
 The tool never writes to Google. The IMAP path opens mailboxes with `EXAMINE`
@@ -34,51 +38,77 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 21 tests
+python3 -m unittest discover -s tests -v     # 26 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
 
-## Add an account
+## Add an account — OAuth (recommended, no app password per account)
 
-### Option 1 — app password (works from a phone, no Cloud project)
+One Google Cloud project and one **Desktop** OAuth client serve **every** Google
+account you own. Adding an account later is one command; there is no per-account
+password to create or revoke.
 
-1. In the Google app, open **Security → 2-Step Verification** and turn it on.
-2. Open <https://myaccount.google.com/apppasswords>, name the app `google-multi`,
-   and copy the 16-character password.
-3. Store it with mode 600 outside the repo, then register:
+### One-time setup (about 5 minutes, works from a phone browser)
+
+1. Open <https://console.cloud.google.com> and create a project (any name).
+2. **APIs & Services → Library** → enable **Gmail API**.
+3. **Google Auth Platform → Data Access** (older UI: **OAuth consent screen**):
+   on first setup choose user type **External** (Workspace: **Internal**), then
+   add scope `https://www.googleapis.com/auth/gmail.readonly`.
+   Then **Audience → Publish app** so publishing status is **In production**.
+   Stay unverified: a personal app with fewer than 100 users may keep using
+   the unverified screen. This is what makes refresh tokens durable.
+   Verification (and its yearly CASA assessment) is only needed to remove the
+   warning or lift the 100-user cap. Workspace accounts can instead choose
+   **Internal** and skip the warning and cap entirely.
+4. **Google Auth Platform → Clients** (older UI: **Credentials**) →
+   **Create client → Desktop app** → download the JSON.
+5. Put the JSON on the host as `~/.config/google-multi-agent/client_secret.json`
+   with mode `600` (never commit it).
+
+If the app stays in **Testing**, every refresh token dies after 7 days and each
+new account must first be added under **Test users**. Publishing to production
+avoids both problems; the trade-off is a one-time “Google hasn't verified this
+app” screen (Advanced → Go to app).
+
+### Every account after that
+
+```bash
+BIN=./bin/google-multi
+
+"$BIN" auth login --account anirut-311 --expect-email anirut.311@gmail.com
+"$BIN" auth login --no-wait --account main       # phone-friendly: prints a URL
+"$BIN" auth complete --account main --url '<URL from the address bar>'
+```
+
+`auth login` records the account in the registry automatically and requests one
+scope, `gmail.readonly`. On a phone, the redirect to `127.0.0.1` will not load —
+that is expected; copy the full URL from the address bar and run `auth complete`.
+
+Check every account without guessing:
+
+```bash
+"$BIN" accounts list            # alias / email / provider / status
+"$BIN" auth status --check      # real read-only call: ok or reauth
+```
+
+### Fallback — app password (only if you cannot create a Cloud project)
+
+Use it for one account, not as the long-term model: an app password is not
+scoped by Google and can also send mail, even though this tool only reads.
+
+1. Turn on **2-Step Verification**, then open
+   <https://myaccount.google.com/apppasswords> and create one.
+2. Store it with mode 600 outside the repo and register:
 
 ```bash
 install -m 600 /dev/null ~/.config/google-multi-agent/oatrice-dev.password
-# put the 16 characters in that file (editor of your choice), then:
+# put the 16 characters in that file, then:
 ./bin/google-multi auth app-password \
   --account oatrice-dev --email Oatrice.dev@gmail.com \
   --password-file ~/.config/google-multi-agent/oatrice-dev.password
 ```
-
-Caveat: an app password is not scoped by Google — it can also send mail, even
-though this tool only reads. Revoke it any time from the same page.
-
-### Option 2 — OAuth `gmail.readonly` (true read-only)
-
-Create one **Desktop** OAuth client (Google Cloud → enable Gmail API → consent
-screen *Testing* with the `gmail.readonly` scope and your addresses as test
-users → download JSON) and save it as
-`~/.config/google-multi-agent/client_secret.json` (mode 600). Then:
-
-```bash
-./bin/google-multi auth login --account oatrice-dev --expect-email Oatrice.dev@gmail.com
-```
-
-On a phone or another machine, start the flow without a listener, approve in the
-browser, and paste the redirect URL back on the host:
-
-```bash
-./bin/google-multi auth login --no-wait --account oatrice-dev
-./bin/google-multi auth complete --account oatrice-dev --url '<redirect URL>'
-```
-
-Testing-mode refresh tokens expire every 7 days.
 
 ## Read mail
 
@@ -111,12 +141,29 @@ per-mailbox; use the All Mail scope instead.
 description) in `~/.local/share/google-multi-agent/photos.sqlite`. Photos are
 never copied or uploaded. `--account all` searches every account in the index.
 
+## Add another source (email provider or data type)
+
+The account registry stores a `provider` per alias, and email commands dispatch
+through `EMAIL_BACKENDS` in `google_multi/cli.py`. To add a new email provider:
+
+1. Write `search(alias, query, max)`, `get(alias, message_id)` and
+   `thread(alias, thread_id)` returning the same row shape (`account`, `id`,
+   `date`, `from`, `to`, `subject`, `body`).
+2. Register a provider name in `KNOWN_PROVIDERS` and the three functions in
+   `EMAIL_BACKENDS`.
+3. Store its credential outside the repo in its own 600 file and add a login
+   command that calls `register_account(alias, <provider>, email)`.
+
+`--account all`, status, and the CLI surface then work unchanged. Google Photos
+is already source-agnostic: `photos index --source <dir|zip>` accepts any Takeout
+export, so a new Google account needs no code at all — only a new export.
+
 ## Where state lives
 
 | Path | Content | Mode |
 | --- | --- | --- |
 | `~/.config/google-multi-agent/tokens/<alias>.json` | OAuth tokens | 600 |
-| `~/.config/google-multi-agent/accounts.json` | alias → email + app-password file path | 600 |
+| `~/.config/google-multi-agent/accounts.json` | registry v2: alias → provider, email, credential path | 600 |
 | `~/.config/google-multi-agent/*.password` | app passwords | 600 |
 | `~/.config/google-multi-agent/client_secret.json` | OAuth client | 600 |
 | `~/.local/share/google-multi-agent/photos.sqlite` | photo index | user |

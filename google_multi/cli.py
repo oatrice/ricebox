@@ -52,6 +52,13 @@ SCOPES = [SCOPE]
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
 ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
+REGISTRY_VERSION = 2
+
+# One registry for every credential type. A new email source is a new provider
+# name here plus a backend entry in EMAIL_BACKENDS.
+PROVIDER_OAUTH = "gmail-oauth"
+PROVIDER_IMAP = "gmail-imap"
+KNOWN_PROVIDERS = (PROVIDER_OAUTH, PROVIDER_IMAP)
 
 ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 HEADER_WANTED = ("From", "To", "Cc", "Date", "Subject", "Message-ID")
@@ -168,12 +175,16 @@ def save_token(alias: str, tok: dict[str, Any]) -> Path:
 
 
 def load_registry() -> dict[str, dict[str, Any]]:
+    """Read the account registry, accepting both the v1 flat file and v2."""
     if not ACCOUNTS_FILE.exists():
         return {}
     try:
         raw = _read_json(ACCOUNTS_FILE)
     except CliError:
         return {}
+    if isinstance(raw.get("accounts"), dict):
+        return {k: v for k, v in raw["accounts"].items() if isinstance(v, dict)}
+    # v1 wrote alias -> entry directly.
     return {k: v for k, v in raw.items() if isinstance(v, dict)}
 
 
@@ -183,7 +194,26 @@ def save_registry(reg: dict[str, dict[str, Any]]) -> None:
         os.chmod(CONFIG_DIR, 0o700)
     except OSError:
         pass
-    _atomic_write(ACCOUNTS_FILE, json.dumps(reg, indent=2, ensure_ascii=False) + "\n", 0o600)
+    payload = {"version": REGISTRY_VERSION, "accounts": {k: reg[k] for k in sorted(reg)}}
+    _atomic_write(ACCOUNTS_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o600)
+
+
+def register_account(alias: str, provider: str, email: str = "", **extra: Any) -> dict[str, Any]:
+    """Add or update an account without ever storing token/password material."""
+    if provider not in KNOWN_PROVIDERS:
+        raise CliError(f"provider ไม่รู้จัก: {provider} (รองรับ: {', '.join(KNOWN_PROVIDERS)})")
+    registry = load_registry()
+    entry = registry.setdefault(alias, {})
+    entry.update(extra)
+    entry["provider"] = provider
+    if email:
+        entry["email"] = email
+    entry.setdefault("addedAt", time.time())
+    entry["updatedAt"] = time.time()
+    if provider == PROVIDER_IMAP:
+        entry["transport"] = "imap"
+    save_registry(registry)
+    return entry
 
 
 def configured_aliases() -> list[str]:
@@ -194,11 +224,19 @@ def configured_aliases() -> list[str]:
     return sorted(aliases)
 
 
+def account_provider(alias: str) -> str:
+    entry = load_registry().get(alias, {})
+    provider = str(entry.get("provider") or "")
+    if provider in KNOWN_PROVIDERS:
+        return provider
+    if entry.get("transport") == "imap":
+        return PROVIDER_IMAP
+    return PROVIDER_OAUTH
+
+
 def account_transport(alias: str) -> str:
-    entry = load_registry().get(alias)
-    if entry and entry.get("transport") == "imap":
-        return "imap"
-    return "oauth"
+    """Kept for callers that only need to know OAuth vs IMAP."""
+    return "imap" if account_provider(alias) == PROVIDER_IMAP else "oauth"
 
 
 def resolve_accounts(account: str) -> list[str]:
@@ -231,7 +269,7 @@ def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challe
         "code_challenge_method": "S256",
         "state": state,
         "access_type": "offline",
-        "prompt": "consent",
+        "prompt": "select_account consent",
         "include_granted_scopes": "true",
     }
     return f"{AUTH_URL}?{urllib.parse.urlencode(params)}"
@@ -568,7 +606,14 @@ def _imap_search(conn: imaplib.IMAP4_SSL, query: str) -> list[bytes]:
     if query.isascii():
         typ, data = conn.uid("SEARCH", "X-GM-RAW", _imap_quote(query))
     else:
-        typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW", _imap_quote(query).encode("utf-8"))
+        # X-GM-RAW only accepts non-ASCII (e.g. Thai) terms as an IMAP
+        # literal: imaplib puts conn.literal after the command line and
+        # waits for the server's continuation response.
+        conn.literal = query.encode("utf-8")
+        try:
+            typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW")
+        finally:
+            conn.literal = None
     if typ != "OK":
         raise CliError(f"ค้นหา IMAP ไม่สำเร็จ: {data!r}")
     return [u for u in (data[0] or b"").split() if u]
@@ -583,22 +628,44 @@ def _imap_literal(data: Any) -> list[bytes]:
 
 
 def _imap_scalars(data: Any) -> bytes:
-    parts = [x for x in (data or []) if isinstance(x, (bytes, bytearray))]
-    return b" ".join(bytes(x) for x in parts)
+    parts: list[bytes] = []
+    for x in data or []:
+        if isinstance(x, (bytes, bytearray)):
+            parts.append(bytes(x))
+        elif isinstance(x, tuple) and x and isinstance(x[0], (bytes, bytearray)):
+            # FETCH puts the response line (INTERNALDATE, X-GM-MSGID, ...)
+            # in front of its literal, as tuple[0].
+            parts.append(bytes(x[0]))
+    return b" ".join(parts)
 
 
-def _hdr_text(raw: bytes) -> str:
+_HEADER_LINE = re.compile(rb"(?im)^(from|to|subject|date|message-id):")
+
+
+def _split_literals(literals: list[bytes]) -> tuple[bytes, bytes]:
+    """Return (header_block, body_block) from FETCH literals in any order."""
+    header, body = b"", b""
+    for chunk in literals:
+        if not header and _HEADER_LINE.search(chunk[:2000]):
+            header = chunk
+        elif not body:
+            body = chunk
+    return header, body
+
+
+def _hdr_text(raw: str | bytes) -> str:
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
     try:
-        return str(email.header.make_header(email.header.decode_header(raw)))
+        return str(email.header.make_header(email.header.decode_header(text)))
     except Exception:
-        return raw.decode("utf-8", "replace")
+        return text
 
 
 def _msg_headers(msg: email.message.Message) -> dict[str, str]:
     out: dict[str, str] = {}
     for name in HEADER_WANTED:
         if msg.get(name):
-            out[name] = _hdr_text(str(msg.get(name)).encode("utf-8", "replace"))
+            out[name] = _hdr_text(msg.get(name))
     return out
 
 
@@ -666,10 +733,11 @@ def imap_search(alias: str, query: str, max_results: int) -> list[dict[str, Any]
                 continue
             scalars = _imap_scalars(data).decode("utf-8", "replace")
             literals = _imap_literal(data)
+            hdr_raw, body_raw = _split_literals(literals)
             headers = {}
-            if literals:
+            if hdr_raw:
                 try:
-                    headers = _msg_headers(email.message_from_bytes(literals[0]))
+                    headers = _msg_headers(email.message_from_bytes(hdr_raw))
                 except Exception:
                     headers = {}
             msgid = re.search(r"X-GM-MSGID (\d+)", scalars)
@@ -684,7 +752,7 @@ def imap_search(alias: str, query: str, max_results: int) -> list[dict[str, Any]
                     "from": headers.get("From", ""),
                     "to": headers.get("To", ""),
                     "subject": headers.get("Subject", ""),
-                    "snippet": _snippet_from(literals[1]) if len(literals) > 1 else "",
+                    "snippet": _snippet_from(body_raw) if body_raw else "",
                 }
             )
         return rows
@@ -718,7 +786,7 @@ def imap_get(alias: str, msgid: str) -> dict[str, Any]:
                 "account": alias,
                 "id": msgid,
                 "threadId": str(int(msg.get("X-GM-THRID", "0") or 0)) if msg.get("X-GM-THRID") else "",
-                "date": _internaldate_iso("") or _hdr_text(str(msg.get("Date", "")).encode()),
+                "date": _internaldate_iso("") or _hdr_text(msg.get("Date", "")),
                 "from": _msg_headers(msg).get("From", ""),
                 "to": _msg_headers(msg).get("To", ""),
                 "subject": _msg_headers(msg).get("Subject", ""),
@@ -756,7 +824,7 @@ def imap_thread(alias: str, thread_id: str) -> dict[str, Any]:
                     "account": alias,
                     "id": str(msg.get("X-GM-MSGID", "")),
                     "threadId": str(thread_id),
-                    "date": _hdr_text(str(msg.get("Date", "")).encode()),
+                    "date": _hdr_text(msg.get("Date", "")),
                     "from": headers.get("From", ""),
                     "to": headers.get("To", ""),
                     "subject": headers.get("Subject", ""),
@@ -772,6 +840,23 @@ def imap_thread(alias: str, thread_id: str) -> dict[str, Any]:
             conn.logout()
         except Exception:
             pass
+
+
+# --------------------------------------------------------------------------
+# backend dispatch: add a provider name + three functions to support a new
+# email source (the registry, --account all and the CLI stay unchanged).
+
+EMAIL_BACKENDS = {
+    PROVIDER_OAUTH: {"search": gmail_search, "get": gmail_get, "thread": gmail_thread},
+    PROVIDER_IMAP: {"search": imap_search, "get": imap_get, "thread": imap_thread},
+}
+
+
+def email_backend(alias: str) -> dict[str, Any]:
+    provider = account_provider(alias)
+    if provider not in EMAIL_BACKENDS:
+        raise CliError(f"ยังไม่มี backend สำหรับ provider '{provider}'")
+    return EMAIL_BACKENDS[provider]
 
 
 # --------------------------------------------------------------------------
@@ -809,8 +894,15 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
             json.dumps({"state": state, "verifier": verifier, "redirect_uri": redirect_uri, "created": time.time()}) + "\n",
             0o600,
         )
-        print(f"เปิด URL นี้ในเบราว์เซอร์ของเครื่องนี้ (พอร์ต {args.port} ต้องว่าง):\n\n{url}\n")
-        print(f"หลัง Google redirect กลับ ให้รัน:\n  google-multi auth complete --account {alias} --url '<URL จาก address bar>'")
+        print(
+            "เปิด URL นี้บนมือถือหรือเบราว์เซอร์ใดก็ได้ (ไม่ต้องใช้เครื่องนี้):\n\n"
+            f"{url}\n"
+        )
+        print(
+            "หลังกดอนุญาต หน้าเว็บจะเด้งไป 127.0.0.1 ซึ่งเปิดไม่ได้บนมือถือ — "
+            "คัดลอก URL ทั้งหมดจาก address bar กลับมา แล้วรัน:\n"
+            f"  google-multi auth complete --account {alias} --url '<URL จาก address bar>'"
+        )
         return 0
 
     with socket.socket() as probe:
@@ -863,9 +955,11 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
+    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
     if args.expect_email and email and email.lower() != args.expect_email.lower():
         print(f"คำเตือน: alias '{alias}' ผูกกับ {email} ไม่ตรงกับ --expect-email", file=sys.stderr)
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    print("เพิ่มบัญชีถัดไปได้ทันที: google-multi auth login --account <alias> (ใช้ OAuth client ตัวเดิม)")
     return 0
 
 
@@ -891,11 +985,13 @@ def cmd_auth_complete(args: argparse.Namespace) -> int:
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
+    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
     try:
         pending_path.unlink()
     except OSError:
         pass
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    print("เพิ่มบัญชีถัดไปได้ทันที: google-multi auth login --account <alias> (ใช้ OAuth client ตัวเดิม)")
     return 0
 
 
@@ -909,7 +1005,15 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
     path = Path(args.password_file).expanduser()
     if not path.exists():
         raise CliError(f"ไม่พบไฟล์รหัสผ่าน: {path}")
-    entry = {"transport": "imap", "email": args.email.strip(), "passwordFile": str(path), "created": time.time()}
+    entry = {
+        "provider": PROVIDER_IMAP,
+        "transport": "imap",
+        "email": args.email.strip(),
+        "passwordFile": str(path),
+        "created": time.time(),
+        "addedAt": time.time(),
+        "updatedAt": time.time(),
+    }
     token = _imap_connect(entry)
     try:
         boxes = _imap_mailboxes(token)
@@ -927,57 +1031,97 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
     return 0
 
 
+def _check_credential(alias: str) -> tuple[bool, str]:
+    """Make a real read-only call to prove the stored credential still works."""
+    provider = account_provider(alias)
+    try:
+        if provider == PROVIDER_IMAP:
+            entry = load_registry()[alias]
+            conn = _imap_connect(entry)
+            try:
+                boxes = _imap_mailboxes(conn)
+                _imap_select(conn, boxes["all"])
+            finally:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+            return True, "อ่าน All Mail ได้"
+        access_token_for(alias)
+        return True, "token ใช้งานได้"
+    except CliError as exc:
+        return False, str(exc)
+
+
 def cmd_auth_status(args: argparse.Namespace) -> int:
     aliases = configured_aliases() if args.account == "all" else resolve_accounts(args.account)
     rows = []
     for alias in aliases:
-        if account_transport(alias) == "imap":
-            entry = load_registry().get(alias, {})
+        provider = account_provider(alias)
+        entry = load_registry().get(alias, {})
+        if provider == PROVIDER_IMAP:
             pw = Path(str(entry.get("passwordFile", ""))).expanduser()
             rows.append(
                 {
                     "account": alias,
                     "email": entry.get("email", ""),
-                    "status": "imap" if pw.exists() else "missing-password",
-                    "transport": "imap",
-                    "tokenFile": str(pw),
+                    "provider": provider,
+                    "status": "ready" if pw.exists() else "missing-password",
+                    "credential": str(pw),
                     "mode": oct(stat.S_IMODE(pw.stat().st_mode)) if pw.exists() else "",
                     "private": _mode_ok(pw) if pw.exists() else False,
                     "expires": "never (app password)",
                 }
             )
-            continue
-        path = token_path(alias)
-        if not path.exists():
-            rows.append({"account": alias, "email": "", "status": "missing", "tokenFile": str(path)})
-            continue
-        tok = load_token(alias)
-        expiry = float(tok.get("expiry") or 0)
-        if tok.get("refresh_token"):
-            status = "ok" if expiry > time.time() or tok.get("refresh_token") else "expired"
         else:
-            status = "ok" if expiry > time.time() else "expired"
-        rows.append(
-            {
-                "account": alias,
-                "email": tok.get("email", ""),
-                "status": status,
-                "scope": tok.get("scope", ""),
-                "tokenFile": str(path),
-                "mode": oct(stat.S_IMODE(path.stat().st_mode)),
-                "private": _mode_ok(path),
-                "expires": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry)) if expiry else "",
-            }
-        )
+            path = token_path(alias)
+            if not path.exists():
+                rows.append(
+                    {
+                        "account": alias,
+                        "email": entry.get("email", ""),
+                        "provider": provider,
+                        "status": "missing",
+                        "credential": str(path),
+                    }
+                )
+                continue
+            tok = load_token(alias)
+            expiry = float(tok.get("expiry") or 0)
+            rows.append(
+                {
+                    "account": alias,
+                    "email": tok.get("email", "") or entry.get("email", ""),
+                    "provider": provider,
+                    "status": "ready",
+                    "scope": tok.get("scope", ""),
+                    "credential": str(path),
+                    "mode": oct(stat.S_IMODE(path.stat().st_mode)),
+                    "private": _mode_ok(path),
+                    "expires": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry)) if expiry else "",
+                }
+            )
+        if getattr(args, "check", False) and rows[-1]["status"] == "ready":
+            ok, detail = _check_credential(alias)
+            rows[-1]["status"] = "ok" if ok else "reauth"
+            rows[-1]["detail"] = detail
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if not rows:
         print("ยังไม่มีบัญชี — รัน auth login --account <alias>")
         return 0
+    print(f"{'account':<16} {'email':<30} {'provider':<12} {'status':<10} credential")
     for r in rows:
-        print(f"{r['account']:<16} {r['email'] or '-':<30} {r['status']:<8} {r['mode']} {r['tokenFile']}")
+        print(f"{r['account']:<16} {r['email'] or '-':<30} {r['provider']:<12} {r['status']:<10} {r['credential']}")
+        if r.get("detail") and r["status"] != "ok":
+            print(f"    {r['detail']}")
     return 0
+
+
+def cmd_accounts_list(args: argparse.Namespace) -> int:
+    """List every alias and its credential, regardless of provider."""
+    return cmd_auth_status(argparse.Namespace(account="all", json=args.json, check=args.check))
 
 
 def cmd_auth_logout(args: argparse.Namespace) -> int:
@@ -985,11 +1129,16 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
     if alias == "all":
         raise CliError("logout ต้องระบุ alias เดียว")
     registry = load_registry()
+    provider = account_provider(alias)
+    if provider == PROVIDER_IMAP:
+        if alias in registry:
+            del registry[alias]
+            save_registry(registry)
+        print(f"ถอดบัญชี IMAP '{alias}' ออกจากทะเบียนแล้ว (ไฟล์รหัสผ่านยังอยู่ — ลบเองได้ถ้าต้องการ)")
+        return 0
     if alias in registry:
         del registry[alias]
         save_registry(registry)
-        print(f"ถอดบัญชี IMAP '{alias}' ออกจากทะเบียนแล้ว (ไฟล์รหัสผ่านยังอยู่ — ลบเองได้ถ้าต้องการ)")
-        return 0
     path = token_path(alias)
     if not path.exists():
         print(f"ไม่มี token ของ '{alias}'")
@@ -1007,10 +1156,8 @@ def cmd_gmail_search(args: argparse.Namespace) -> int:
     aliases = resolve_accounts(args.account)
     rows: list[dict[str, Any]] = []
     for alias in aliases:
-        if account_transport(alias) == "imap":
-            rows.extend(imap_search(alias, args.query, args.max))
-        else:
-            rows.extend(gmail_search(alias, args.query, args.max))
+        backend = email_backend(alias)
+        rows.extend(backend["search"](alias, args.query, args.max))
     rows.sort(key=lambda r: r.get("date", ""), reverse=True)
     rows = rows[: args.max]
     if args.json:
@@ -1042,9 +1189,7 @@ def _find_in_all(account: str, fn) -> Any:
 
 def cmd_gmail_get(args: argparse.Namespace) -> int:
     def fetch(alias: str) -> dict[str, Any]:
-        if account_transport(alias) == "imap":
-            return imap_get(alias, args.id)
-        return gmail_get(alias, args.id)
+        return email_backend(alias)["get"](alias, args.id)
 
     data = _find_in_all(args.account, fetch)
     if args.json:
@@ -1058,9 +1203,7 @@ def cmd_gmail_get(args: argparse.Namespace) -> int:
 
 def cmd_gmail_thread(args: argparse.Namespace) -> int:
     def fetch(alias: str) -> dict[str, Any]:
-        if account_transport(alias) == "imap":
-            return imap_thread(alias, args.id)
-        return gmail_thread(alias, args.id)
+        return email_backend(alias)["thread"](alias, args.id)
 
     data = _find_in_all(args.account, fetch)
     if args.json:
@@ -1205,14 +1348,22 @@ def build_parser() -> argparse.ArgumentParser:
     complete.add_argument("--client-secret")
     complete.set_defaults(func=cmd_auth_complete)
 
-    status = asub.add_parser("status", help="ดูสถานะ token")
+    status = asub.add_parser("status", help="ดูสถานะ token/credential ทุกบัญชี")
     status.add_argument("--account", default="all")
     status.add_argument("--json", action="store_true")
+    status.add_argument("--check", action="store_true", help="ยิงเช็กกับผู้ให้บริการจริง (read-only) ว่า credential ยังใช้ได้")
     status.set_defaults(func=cmd_auth_status)
 
     logout = asub.add_parser("logout", help="ลบ token ของ alias")
     logout.add_argument("--account", required=True)
     logout.set_defaults(func=cmd_auth_logout)
+
+    accounts = sub.add_parser("accounts", help="ดูบัญชีทั้งหมดที่เพิ่มไว้ (ทุก provider)")
+    acct_sub = accounts.add_subparsers(dest="accounts_cmd", required=True)
+    alist = acct_sub.add_parser("list", help="ตาราง alias / email / provider / สถานะ")
+    alist.add_argument("--json", action="store_true")
+    alist.add_argument("--check", action="store_true", help="ยิงเช็กกับผู้ให้บริการจริง (read-only)")
+    alist.set_defaults(func=cmd_accounts_list)
 
     gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
     gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)

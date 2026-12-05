@@ -35,6 +35,7 @@ class HelperTests(unittest.TestCase):
         url = cli.build_auth_url(client, "http://127.0.0.1:8765/", "st", "ch")
         self.assertIn("gmail.readonly", url)
         self.assertIn("access_type=offline", url)
+        self.assertIn("select_account", url)
         self.assertNotIn("gmail.modify", url)
         self.assertNotIn("mail.google.com", url)
 
@@ -80,7 +81,13 @@ class HelperTests(unittest.TestCase):
     def test_resolve_all(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            with mock.patch.multiple(cli, CONFIG_DIR=root, TOKENS_DIR=root / "tokens", PENDING_DIR=root / "pending"):
+            with mock.patch.multiple(
+                cli,
+                CONFIG_DIR=root,
+                TOKENS_DIR=root / "tokens",
+                PENDING_DIR=root / "pending",
+                ACCOUNTS_FILE=root / "accounts.json",
+            ):
                 cli.save_token("b", {"refresh_token": "r"})
                 cli.save_token("a", {"refresh_token": "r"})
                 self.assertEqual(cli.resolve_accounts("all"), ["a", "b"])
@@ -166,6 +173,75 @@ class ImapTests(unittest.TestCase):
                 self.assertEqual(cli.account_transport("oatrice-dev"), "imap")
                 self.assertEqual(cli.account_transport("missing"), "oauth")
                 self.assertEqual(cli.configured_aliases(), ["oatrice-dev"])
+
+
+class RegistryTests(unittest.TestCase):
+    def _patch(self, root: Path):
+        return mock.patch.multiple(
+            cli,
+            CONFIG_DIR=root,
+            TOKENS_DIR=root / "tokens",
+            PENDING_DIR=root / "pending",
+            ACCOUNTS_FILE=root / "accounts.json",
+        )
+
+    def test_v1_flat_registry_still_loads(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "accounts.json").write_text(
+                _json.dumps({"old": {"transport": "imap", "email": "a@b.c", "passwordFile": "/tmp/x"}})
+            )
+            with self._patch(root):
+                self.assertEqual(cli.account_provider("old"), cli.PROVIDER_IMAP)
+                self.assertEqual(cli.account_transport("old"), "imap")
+
+    def test_save_registry_writes_v2_without_secrets(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self._patch(root):
+                cli.register_account("oa", cli.PROVIDER_OAUTH, "oa@example.com", scopes=[cli.SCOPE])
+                raw = _json.loads((root / "accounts.json").read_text())
+                self.assertEqual(raw["version"], cli.REGISTRY_VERSION)
+                entry = raw["accounts"]["oa"]
+                self.assertEqual(entry["provider"], cli.PROVIDER_OAUTH)
+                self.assertEqual(entry["email"], "oa@example.com")
+                self.assertNotIn("refresh_token", entry)
+                self.assertNotIn("access_token", entry)
+                self.assertEqual(stat.S_IMODE((root / "accounts.json").stat().st_mode), 0o600)
+
+    def test_provider_wins_over_legacy_transport(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self._patch(root):
+                cli.save_registry(
+                    {
+                        "switched": {
+                            "provider": cli.PROVIDER_OAUTH,
+                            "transport": "imap",
+                            "email": "s@example.com",
+                        }
+                    }
+                )
+                self.assertEqual(cli.account_provider("switched"), cli.PROVIDER_OAUTH)
+                self.assertEqual(cli.account_transport("switched"), "oauth")
+
+    def test_unknown_provider_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._patch(Path(tmp)):
+                with self.assertRaises(cli.CliError):
+                    cli.register_account("x", "carrier-pigeon")
+
+    def test_email_backend_follows_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self._patch(Path(tmp)):
+                cli.save_registry({"i": {"provider": cli.PROVIDER_IMAP}})
+                self.assertIs(cli.email_backend("i")["search"], cli.imap_search)
+                self.assertIs(cli.email_backend("unknown")["search"], cli.gmail_search)
 
 
 def make_jpeg(make: str, model: str, dto: str = "2019:05:04 12:00:00") -> bytes:
