@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from google_multi import cli, exif
+from google_multi import cli, exif, mailindex
 
 
 def b64(text: str) -> str:
@@ -275,6 +275,114 @@ def make_jpeg(make: str, model: str, dto: str = "2019:05:04 12:00:00") -> bytes:
     tiff = b"II" + struct.pack("<HI", 42, ifd0_off) + ifd0 + make_b + model_b + dto_b + exif
     app1 = b"\xff\xe1" + struct.pack(">H", 2 + 6 + len(tiff)) + b"Exif\x00\x00" + tiff
     return b"\xff\xd8" + app1 + b"\xff\xd9"
+
+
+class MailIndexTests(unittest.TestCase):
+    def _conn(self, root: Path):
+        return mailindex.connect(root / "mail.sqlite")
+
+    def _row(self, msg_id: str, subject: str, date: str, sender: str = "shop@example.com"):
+        return {
+            "account": "demo",
+            "id": msg_id,
+            "threadId": "t" + msg_id,
+            "date": date,
+            "from": sender,
+            "to": "me@example.com",
+            "subject": subject,
+            "snippet": "order receipt",
+        }
+
+    def test_upsert_search_and_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._conn(Path(tmp))
+            try:
+                self.assertTrue(mailindex.upsert_message(conn, "demo", self._row("1", "Canon EOS RP receipt", "2024-03-01T00:00:00Z"), "gmail-oauth"))
+                self.assertTrue(mailindex.upsert_message(conn, "demo", self._row("2", "Lazada order", "2025-01-01T00:00:00Z", "lazada@example.com"), "gmail-oauth"))
+                self.assertFalse(mailindex.upsert_message(conn, "demo", self._row("1", "Canon EOS RP receipt updated", "2024-03-01T00:00:00Z"), "gmail-oauth"))
+                conn.commit()
+
+                hits = mailindex.search(conn, ["demo"], "Canon", 10)
+                self.assertEqual([h["id"] for h in hits], ["1"])
+                self.assertEqual(hits[0]["source"], "local")
+
+                hits = mailindex.search(conn, ["demo"], "from:lazada", 10)
+                self.assertEqual([h["id"] for h in hits], ["2"])
+
+                hits = mailindex.search(conn, ["demo"], "after:2024-06-01", 10)
+                self.assertEqual([h["id"] for h in hits], ["2"])
+
+                hits = mailindex.search(conn, ["other"], "Canon", 10)
+                self.assertEqual(hits, [])
+            finally:
+                conn.close()
+
+    def test_thai_query_falls_back_to_like(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._conn(Path(tmp))
+            try:
+                row = self._row("3", "ใบเสร็จกล้อง Canon EOS RP", "2024-05-05T00:00:00Z", "bigcamera@example.com")
+                row["snippet"] = "ใบเสร็จร้านบิ๊กคาเมร่า"
+                mailindex.upsert_message(conn, "demo", row, "gmail-imap")
+                conn.commit()
+                hits = mailindex.search(conn, ["demo"], "ใบเสร็จ", 10)
+                self.assertEqual([h["id"] for h in hits], ["3"])
+            finally:
+                conn.close()
+
+    def test_sync_is_idempotent_and_indexes_attachments(self):
+        rows = [self._row("10", "Canon invoice", "2024-02-02T00:00:00Z")]
+        full = dict(rows[0])
+        full["body"] = "invoice body"
+        full["attachments"] = [{"part_id": "2", "filename": "invoice.pdf", "mime": "application/pdf", "size": 1234}]
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._conn(Path(tmp))
+            try:
+                with mock.patch.object(cli, "account_provider", return_value=cli.PROVIDER_OAUTH), \
+                     mock.patch.object(cli, "gmail_search", return_value=rows), \
+                     mock.patch.object(cli, "gmail_get", return_value=full):
+                    first = mailindex.sync_account(conn, "demo", "canon", 10, full=True)
+                    second = mailindex.sync_account(conn, "demo", "canon", 10, full=True)
+                self.assertEqual((first["added"], first["updated"]), (1, 0))
+                self.assertEqual((second["added"], second["updated"]), (0, 1))
+                hits = mailindex.search_attachments(conn, ["demo"], name="invoice")
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["filename"], "invoice.pdf")
+                self.assertEqual(hits[0]["mime"], "application/pdf")
+            finally:
+                conn.close()
+
+    def test_gmail_attachment_metadata(self):
+        payload = {
+            "mimeType": "multipart/mixed",
+            "parts": [
+                {"mimeType": "text/plain", "body": {"data": "aGk="}},
+                {
+                    "partId": "2",
+                    "mimeType": "application/pdf",
+                    "filename": "receipt.pdf",
+                    "body": {"size": 999},
+                    "headers": [{"name": "Content-Disposition", "value": "attachment; filename=receipt.pdf"}],
+                },
+            ],
+        }
+        atts = cli._gmail_attachments(payload)
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(atts[0]["filename"], "receipt.pdf")
+        self.assertEqual(atts[0]["size"], 999)
+        self.assertFalse(atts[0]["inline"])
+
+    def test_imap_attachment_metadata(self):
+        from email.message import EmailMessage
+
+        msg = EmailMessage()
+        msg["Subject"] = "receipt"
+        msg.set_content("body")
+        msg.add_attachment(b"%PDF-1.4", maintype="application", subtype="pdf", filename="receipt.pdf")
+        atts = cli._imap_attachments(msg)
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(atts[0]["filename"], "receipt.pdf")
+        self.assertEqual(atts[0]["mime"], "application/pdf")
 
 
 class ExifTests(unittest.TestCase):
