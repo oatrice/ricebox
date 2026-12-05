@@ -3,6 +3,7 @@
 > Project name: **ricebox**. The CLI binary and Python package are still
 > `google-multi`; renaming them is a separate change.
 > Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md).
+> [![pipeline status](https://gitlab.com/oatricedev/ricebox/badges/main/pipeline.svg)](https://gitlab.com/oatricedev/ricebox/-/commits/main)
 
 A personal, read-first Google bot for a headless host: one CLI that reads
 **Gmail** and searches a **Google Photos** library across any number of Google
@@ -125,6 +126,31 @@ BIN=./bin/google-multi
 Gmail search syntax works on both transports (`from:`, `subject:`, `after:`,
 `OR`, quotes). `in:anywhere` is rejected on IMAP because message IDs are
 per-mailbox; use the All Mail scope instead.
+
+## Local search index
+
+The index is a cache of read-only search results, not a mailbox mirror. It makes
+repeat questions fast and works offline; every row keeps its account and message
+id.
+
+```bash
+# Cache what matches a query (run once per range you care about)
+"$BIN" index sync --account all --query 'after:2020/01/01' --limit 500
+"$BIN" index sync --account oatrice-dev --query 'has:attachment' --limit 50 --full
+
+# Search the cache; Gmail-style from:/to:/subject:/after:/before: work
+"$BIN" gmail search --account all --local --query 'Canon EOS RP'
+"$BIN" gmail search --account all --local --query 'from:bigcamera after:2023-01-01' --json
+
+# Inspect the cache and attachments
+"$BIN" index status --account all
+"$BIN" index attachments --account all --name pdf
+"$BIN" index forget --account oatrice-dev
+```
+
+`--full` also fetches the body and attachment metadata (slower). Without it the
+index stores headers and snippet. Thai queries fall back to a substring match
+because FTS5 tokenisation does not split Thai text.
 
 ## Search photos (Takeout index)
 

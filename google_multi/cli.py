@@ -35,7 +35,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import photos
+from . import mailindex, photos
 
 APP = "google-multi"
 CONFIG_DIR = Path(os.environ.get("GOOGLE_MULTI_CONFIG", Path.home() / ".config" / "google-multi-agent"))
@@ -420,6 +420,54 @@ def _headers(payload: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def _gmail_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect attachment metadata from a Gmail MIME payload (no bodies)."""
+    out: list[dict[str, Any]] = []
+
+    def walk(part: dict[str, Any]) -> None:
+        filename = part.get("filename") or ""
+        body = part.get("body", {}) or {}
+        if filename:
+            disposition = ""
+            for header in part.get("headers", []) or []:
+                if header.get("name", "").lower() == "content-disposition":
+                    disposition = header.get("value", "").lower()
+            out.append(
+                {
+                    "part_id": str(part.get("partId") or filename),
+                    "filename": filename,
+                    "mime": part.get("mimeType", ""),
+                    "size": int(body.get("size") or 0),
+                    "inline": 1 if disposition.startswith("inline") else 0,
+                }
+            )
+        for child in part.get("parts") or []:
+            walk(child)
+
+    walk(payload or {})
+    return out
+
+
+def _imap_attachments(msg: email.message.Message) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for index, part in enumerate(msg.walk()):
+        filename = part.get_filename()
+        if not filename:
+            continue
+        payload = part.get_payload(decode=True) or b""
+        disposition = (part.get("Content-Disposition") or "").strip().lower()
+        out.append(
+            {
+                "part_id": str(index),
+                "filename": _hdr_text(filename),
+                "mime": part.get_content_type(),
+                "size": len(payload),
+                "inline": 1 if disposition.startswith("inline") else 0,
+            }
+        )
+    return out
+
+
 def _b64(data: str) -> str:
     return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
 
@@ -502,8 +550,10 @@ def gmail_search(alias: str, query: str, max_results: int) -> list[dict[str, Any
 def gmail_get(alias: str, message_id: str) -> dict[str, Any]:
     msg = gmail_request(alias, f"/messages/{message_id}", {"format": "full"})
     out = _summary(alias, msg)
-    out["headers"] = _headers(msg.get("payload", {}) or {})
-    out["body"] = _body_text(msg.get("payload", {}) or {})
+    payload = msg.get("payload", {}) or {}
+    out["headers"] = _headers(payload)
+    out["body"] = _body_text(payload)
+    out["attachments"] = _gmail_attachments(payload)
     return out
 
 
@@ -793,6 +843,7 @@ def imap_get(alias: str, msgid: str) -> dict[str, Any]:
                 "mailbox": mailbox,
                 "headers": _msg_headers(msg),
                 "body": _msg_text(msg),
+                "attachments": _imap_attachments(msg),
             }
             return out
         raise CliError("ไม่พบข้อความนี้ในบัญชีที่เลือก")
@@ -1154,12 +1205,20 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
 
 def cmd_gmail_search(args: argparse.Namespace) -> int:
     aliases = resolve_accounts(args.account)
-    rows: list[dict[str, Any]] = []
-    for alias in aliases:
-        backend = email_backend(alias)
-        rows.extend(backend["search"](alias, args.query, args.max))
-    rows.sort(key=lambda r: r.get("date", ""), reverse=True)
-    rows = rows[: args.max]
+    if getattr(args, "local", False):
+        accounts = None if args.account == "all" else aliases
+        conn = mailindex.connect(args.db)
+        try:
+            rows = mailindex.search(conn, accounts, args.query, args.max)
+        finally:
+            conn.close()
+    else:
+        rows: list[dict[str, Any]] = []
+        for alias in aliases:
+            backend = email_backend(alias)
+            rows.extend(backend["search"](alias, args.query, args.max))
+        rows.sort(key=lambda r: r.get("date", ""), reverse=True)
+        rows = rows[: args.max]
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
@@ -1214,6 +1273,80 @@ def cmd_gmail_thread(args: argparse.Namespace) -> int:
         print(f"Subject: {m['subject']}\n")
         print(m["body"])
         print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# local mail index
+
+
+def cmd_index_sync(args: argparse.Namespace) -> int:
+    aliases = resolve_accounts(args.account)
+    conn = mailindex.connect(args.db)
+    try:
+        total = {"fetched": 0, "added": 0, "updated": 0}
+        for alias in aliases:
+            stats = mailindex.sync_account(conn, alias, args.query, args.limit, args.full)
+            for key in total:
+                total[key] += stats[key]
+            print(
+                f"  {alias} [{stats['provider']}]: ดึง {stats['fetched']} ข้อความ "
+                f"(ใหม่ {stats['added']}, อัปเดต {stats['updated']})"
+            )
+    finally:
+        conn.close()
+    print(f"รวม: {total['fetched']} ข้อความ (ใหม่ {total['added']}, อัปเดต {total['updated']}) — DB: {args.db or mailindex.default_db()}")
+    return 0
+
+
+def cmd_index_status(args: argparse.Namespace) -> int:
+    accounts = None if args.account == "all" else [_check_alias(args.account)]
+    conn = mailindex.connect(args.db)
+    try:
+        data = mailindex.stats(conn, accounts)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    if not data["messages"]:
+        print("ยังไม่มีข้อความใน index — ใช้ index sync ก่อน")
+        return 0
+    print(f"ข้อความ {data['messages']} รายการ, ไฟล์แนบ {data['attachments']} รายการ — DB: {args.db or mailindex.default_db()}")
+    for row in data["accounts"]:
+        print(f"  {row['account']:<16} {row['n']:>7}  {row['first'] or '-'} .. {row['last'] or '-'}")
+    return 0
+
+
+def cmd_index_attachments(args: argparse.Namespace) -> int:
+    accounts = None if args.account == "all" else [_check_alias(args.account)]
+    conn = mailindex.connect(args.db)
+    try:
+        rows = mailindex.search_attachments(conn, accounts, name=args.name, mime=args.mime, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("ไม่พบไฟล์แนบตามเงื่อนไข")
+        return 0
+    for row in rows:
+        size = f"{row['size'] / 1024:.0f} KB" if row["size"] else "-"
+        print(f"[{row['account']}] {row['filename']}  ({row['mime'] or '?'}, {size})  id={row['message_id']}")
+    return 0
+
+
+def cmd_index_forget(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("index forget ต้องระบุ alias เดียว")
+    conn = mailindex.connect(args.db)
+    try:
+        removed = mailindex.forget(conn, alias)
+    finally:
+        conn.close()
+    print(f"ลบ index ของ '{alias}' แล้ว {removed} ข้อความ (เมลจริงไม่ถูกแตะ)")
     return 0
 
 
@@ -1373,6 +1506,8 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("--query", required=True)
     search.add_argument("--max", type=int, default=20)
     search.add_argument("--json", action="store_true")
+    search.add_argument("--local", action="store_true", help="ค้นจาก index ในเครื่องแทนการยิง remote")
+    search.add_argument("--db", help="path ของ mail.sqlite")
     search.set_defaults(func=cmd_gmail_search)
 
     get = gsub.add_parser("get", help="อ่านข้อความเดียว")
@@ -1386,6 +1521,37 @@ def build_parser() -> argparse.ArgumentParser:
     thread.add_argument("--id", required=True)
     thread.add_argument("--json", action="store_true")
     thread.set_defaults(func=cmd_gmail_thread)
+
+    index_p = sub.add_parser("index", help="index เมลในเครื่อง (SQLite FTS5)")
+    isub = index_p.add_subparsers(dest="index_cmd", required=True)
+
+    isync = isub.add_parser("sync", help="ดึงผลค้นจาก remote มาเก็บใน index")
+    isync.add_argument("--account", required=True)
+    isync.add_argument("--query", default="", help="Gmail query (ว่าง = ทั้งหมดเท่าที่ limit ไหว)")
+    isync.add_argument("--limit", type=int, default=500)
+    isync.add_argument("--full", action="store_true", help="ดึงเนื้อหาและไฟล์แนบเต็ม (ช้ากว่า)")
+    isync.add_argument("--db")
+    isync.set_defaults(func=cmd_index_sync)
+
+    istatus = isub.add_parser("status", help="สรุปจำนวนข้อความ/ไฟล์แนบใน index")
+    istatus.add_argument("--account", default="all")
+    istatus.add_argument("--json", action="store_true")
+    istatus.add_argument("--db")
+    istatus.set_defaults(func=cmd_index_status)
+
+    iatt = isub.add_parser("attachments", help="ค้นไฟล์แนบใน index")
+    iatt.add_argument("--account", default="all")
+    iatt.add_argument("--name", help="ชื่อไฟล์บางส่วน")
+    iatt.add_argument("--mime", help="เช่น application/pdf")
+    iatt.add_argument("--limit", type=int, default=50)
+    iatt.add_argument("--json", action="store_true")
+    iatt.add_argument("--db")
+    iatt.set_defaults(func=cmd_index_attachments)
+
+    iforget = isub.add_parser("forget", help="ลบ index ของบัญชี")
+    iforget.add_argument("--account", required=True)
+    iforget.add_argument("--db")
+    iforget.set_defaults(func=cmd_index_forget)
 
     photos_p = sub.add_parser("photos", help="Google Photos จาก Takeout export (offline index)")
     psub = photos_p.add_subparsers(dest="photos_cmd", required=True)
