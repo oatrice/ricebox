@@ -1518,7 +1518,7 @@ def cmd_index_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("index forget ต้องระบุ alias เดียว")
-    conn = mailindex.connect(args.db, create=False)
+    conn = mailindex.connect(args.db, create=False, readonly=False)
     try:
         removed = mailindex.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:
@@ -1616,7 +1616,7 @@ def cmd_photos_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("forget ต้องระบุ alias เดียว")
-    conn = photos.connect(args.db, create=False)
+    conn = photos.connect(args.db, create=False, readonly=False)
     try:
         removed = photos.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:

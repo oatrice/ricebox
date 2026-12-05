@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -92,11 +93,15 @@ def _missing_columns(conn: sqlite3.Connection) -> list[str]:
     return [name for name in MEDIA_COLUMNS if name not in present]
 
 
-def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
+def connect(
+    db_path: str | Path | None = None,
+    create: bool = True,
+    readonly: bool | None = None,
+) -> sqlite3.Connection:
     """Open the photo index.
 
-    `create=False` is for read commands: no DDL, no chmod, no file creation; a
-    missing schema is reported instead of being built during a read.
+    `create=False` never creates the file or runs DDL. `readonly` defaults to
+    `not create`; `forget` passes `False` so it can delete rows.
     """
     path = Path(db_path).expanduser() if db_path else default_db()
     default_dir = default_db().parent
@@ -112,6 +117,7 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
             pass
     elif path.parent.stat().st_mode & 0o077:
         _warn_loose_dir(path.parent)
+    readonly = (not create) if readonly is None else readonly
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     if not create:
@@ -126,8 +132,10 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
                 f"รัน photos index ก่อน ({path})"
             )
         conn.execute("PRAGMA busy_timeout=5000")
-        # Defence in depth: even a bug in a read command cannot write.
-        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA secure_delete=ON")
+        if readonly:
+            # Defence in depth: even a bug in a read command cannot write.
+            conn.execute("PRAGMA query_only=ON")
         return conn
     try:
         os.chmod(path, 0o600)  # before WAL/schema so every side file inherits it

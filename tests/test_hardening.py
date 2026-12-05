@@ -469,6 +469,61 @@ class ReadPathTests(Base):
         self.assertIn("ไม่เปลี่ยนสิทธิ์", err.getvalue())
 
 
+class ForgetTests(Base):
+    def test_cli_forget_deletes_rows_with_vacuum(self):
+        db = self.data / "mail.sqlite"
+        conn = mailindex.connect(db)
+        mailindex.upsert_message(conn, "a", {"id": "m1", "body": "hello", "size": 5}, "gmail-oauth")
+        conn.commit()
+        conn.close()
+
+        pdb = self.data / "photos.sqlite"
+        pconn = photos.connect(pdb)
+        pconn.execute(
+            "INSERT INTO media (account, source, member, filename) VALUES ('a','s','m','f.jpg')"
+        )
+        pconn.commit()
+        pconn.close()
+
+        for argv in (
+            ["index", "forget", "--account", "a", "--db", str(db), "--vacuum"],
+            ["photos", "forget", "--account", "a", "--db", str(pdb), "--vacuum"],
+        ):
+            with self.subTest(argv=argv[0]):
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(cli.main(argv), 0)
+
+        check = sqlite3.connect(db)
+        try:
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
+        finally:
+            check.close()
+        check = sqlite3.connect(pdb)
+        try:
+            self.assertEqual(check.execute("SELECT COUNT(*) FROM media").fetchone()[0], 0)
+        finally:
+            check.close()
+
+    def test_forget_without_a_database_does_not_create_one(self):
+        missing = self.data / "missing.sqlite"
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(cli.main(["index", "forget", "--account", "a", "--db", str(missing)]), 2)
+        self.assertIn("ไม่พบ index", err.getvalue())
+        self.assertFalse(missing.exists())
+
+    def test_photos_status_on_a_loose_directory_does_not_crash(self):
+        custom = self.root / "photos-store"
+        custom.mkdir(mode=0o755)
+        pdb = custom / "photos.sqlite"
+        photos.connect(pdb).close()
+        os.chmod(custom, 0o755)
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            self.assertEqual(cli.main(["photos", "status", "--db", str(pdb)]), 0)
+        self.assertIn("ไม่เปลี่ยนสิทธิ์", err.getvalue())
+
+
 class McpInputTests(Base):
     def test_invalid_message_id_is_rejected(self):
         for bad in ("../../etc", "a/b", "a?x=1", "", "x" * 200):

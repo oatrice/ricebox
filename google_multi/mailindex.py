@@ -153,12 +153,17 @@ def rebuild_fts(conn: sqlite3.Connection) -> int:
     return int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
 
 
-def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
+def connect(
+    db_path: str | Path | None = None,
+    create: bool = True,
+    readonly: bool | None = None,
+) -> sqlite3.Connection:
     """Open the index.
 
-    `create=False` is for read commands: no DDL, no FTS rebuild, no chmod, and
-    no file creation. A missing or outdated schema is reported so the caller
-    runs `index sync` instead of writing during a read.
+    `create=False` never creates the file or runs DDL; it is what read commands
+    and `forget` use. `readonly` defaults to `not create` and adds
+    `PRAGMA query_only`; `forget` passes `readonly=False` because deleting rows
+    is a write on an index that must already exist.
     """
     path = Path(db_path).expanduser() if db_path else default_db()
     default_dir = default_db().parent
@@ -176,6 +181,7 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
             pass
     elif path.parent.stat().st_mode & 0o077:
         _warn_loose_dir(path.parent)
+    readonly = (not create) if readonly is None else readonly
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     if not create:
@@ -187,8 +193,10 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
                 "รัน index sync --account all ก่อน"
             )
         conn.execute("PRAGMA busy_timeout=5000")
-        # Defence in depth: even a bug in a read command cannot write.
-        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA secure_delete=ON")
+        if readonly:
+            # Defence in depth: even a bug in a read command cannot write.
+            conn.execute("PRAGMA query_only=ON")
         return conn
     try:
         os.chmod(path, 0o600)  # mail bodies live here: never group/other readable
