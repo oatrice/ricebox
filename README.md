@@ -226,6 +226,7 @@ export, so a new Google account needs no code at all — only a new export.
 | --- | --- | --- |
 | `~/.config/google-multi-agent/tokens/<alias>.json` | OAuth tokens | 600 |
 | `~/.config/google-multi-agent/accounts.json` | registry v2: alias → provider, email, credential path | 600 |
+| `~/.config/google-multi-agent/accounts.json.bak` | previous registry, written before every change | 600 |
 | `~/.config/google-multi-agent/*.password` | app passwords | 600 |
 | `~/.config/google-multi-agent/client_secret.json` | OAuth client | 600 |
 | `~/.local/share/google-multi-agent/photos.sqlite` | photo index | user |

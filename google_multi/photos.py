@@ -61,12 +61,21 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
         if not create:
             raise IndexNotFound(f"ไม่พบ photo index: {path} — รัน photos index ก่อน")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        try:
-            os.chmod(path.parent, 0o700)
-        except OSError:
-            pass
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.DatabaseError:
+        pass
     conn.execute("PRAGMA secure_delete=ON")
     conn.executescript(SCHEMA)
     try:
@@ -169,6 +178,7 @@ def index_source(
     account: str,
     source: str | Path,
     progress: Any = None,
+    commit_every: int = 500,
 ) -> dict[str, int]:
     src = Path(source).expanduser()
     if not src.exists():
@@ -192,6 +202,8 @@ def index_source(
             stats["media"] += 1
             stats["with_exif"] += 1 if exif.get("model") else 0
             stats["added" if _upsert(conn, row) else "updated"] += 1
+            if commit_every > 0 and stats["media"] % commit_every == 0:
+                conn.commit()
             if progress and stats["media"] % 500 == 0:
                 progress(stats)
     elif zipfile.is_zipfile(src):
@@ -212,6 +224,8 @@ def index_source(
                 stats["media"] += 1
                 stats["with_exif"] += 1 if exif.get("model") else 0
                 stats["added" if _upsert(conn, row) else "updated"] += 1
+                if commit_every > 0 and stats["media"] % commit_every == 0:
+                    conn.commit()
                 if progress and stats["media"] % 500 == 0:
                     progress(stats)
     else:

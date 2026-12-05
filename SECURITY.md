@@ -23,6 +23,14 @@ directory as sensitive.
   zeroed. `forget --vacuum` also rewrites the file to drop free-page remnants.
 - **Registry stores paths, not secrets:** `accounts.json` holds the email and the
   path of the app-password file; the password itself stays in its own `600` file.
+- **Registry is never silently reset:** a corrupt `accounts.json` is an error, not
+  an empty registry; every write keeps `accounts.json.bak` and top-level metadata.
+- **Granted scope must stay read-only:** the token response is checked against
+  `{gmail.readonly}`, `include_granted_scopes` is not sent, and the registry stores
+  the scope actually granted.
+- **Index files are private:** `mail.sqlite`/`photos.sqlite` are `600` inside a
+  `700` directory, with `journal_mode=WAL` and `busy_timeout=5000`; sync commits in
+  batches so a reader is not blocked for the whole run.
 - **Photos are indexed, not copied:** `photos index` records paths and metadata in
   SQLite. It never uploads or duplicates image data.
 
