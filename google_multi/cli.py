@@ -399,7 +399,6 @@ def access_token_for(alias: str, client: dict[str, str] | None = None, save: boo
         raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
     client = client or load_client(None)
     tok = refresh_access_token(client, tok)
-    tok = refresh_access_token(client, tok)
     check_readonly_scope(tok)
     if save:
         save_token(alias, tok)

@@ -68,7 +68,7 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
     try:
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o600)  # before WAL/schema so every side file inherits it
     except OSError:
         pass
     try:
@@ -78,10 +78,6 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
         pass
     conn.execute("PRAGMA secure_delete=ON")
     conn.executescript(SCHEMA)
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
     return conn
 
 

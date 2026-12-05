@@ -233,6 +233,50 @@ class DatabaseHardeningTests(Base):
             conn.close()
 
 
+class AccessTokenRefreshTests(Base):
+    READONLY = "https://www.googleapis.com/auth/gmail.readonly"
+
+    def expired_token(self) -> Path:
+        self.tokens.mkdir(parents=True, exist_ok=True)
+        token = self.tokens / "a.json"
+        token.write_text(
+            json.dumps({"refresh_token": "R", "expiry": 0, "scope": self.READONLY}), encoding="utf-8"
+        )
+        os.chmod(token, 0o600)
+        return token
+
+    def test_refresh_is_called_once_and_save_false_skips_the_write(self):
+        self.expired_token()
+        client = {"client_id": "i", "client_secret": "s", "path": "x"}
+        fresh = {"access_token": "new", "refresh_token": "R", "scope": self.READONLY}
+
+        with mock.patch.object(cli, "refresh_access_token", return_value=fresh) as refresh, mock.patch.object(
+            cli, "save_token"
+        ) as save:
+            self.assertEqual(cli.access_token_for("a", client=client, save=False), "new")
+        self.assertEqual(refresh.call_count, 1)
+        save.assert_not_called()
+
+        with mock.patch.object(cli, "refresh_access_token", return_value=fresh) as refresh, mock.patch.object(
+            cli, "save_token"
+        ) as save:
+            cli.access_token_for("a", client=client)
+        self.assertEqual(refresh.call_count, 1)
+        self.assertEqual(save.call_count, 1)
+
+    def test_save_false_keeps_the_token_file_bytes(self):
+        token = self.expired_token()
+        before = token.read_bytes()
+        client = {"client_id": "i", "client_secret": "s", "path": "x"}
+        with mock.patch.object(
+            cli,
+            "refresh_access_token",
+            return_value={"access_token": "new", "refresh_token": "R", "scope": self.READONLY},
+        ):
+            cli.access_token_for("a", client=client, save=False)
+        self.assertEqual(token.read_bytes(), before)
+
+
 class McpInputTests(Base):
     def test_invalid_message_id_is_rejected(self):
         for bad in ("../../etc", "a/b", "a?x=1", "", "x" * 200):
