@@ -374,6 +374,23 @@ class ReadPathTests(Base):
             conn.close()
         self.assertEqual(self.snapshot(db), before)
 
+    def test_cli_max_is_capped_at_500(self):
+        db = self.seed()
+        seen: list[int] = []
+        original = mailindex.search
+
+        def spy(conn, accounts, query, limit):
+            seen.append(limit)
+            return original(conn, accounts, query, limit)
+
+        out = io.StringIO()
+        with mock.patch.object(mailindex, "search", side_effect=spy), redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                cli.main(["gmail", "search", "--account", "a", "--local", "--db", str(db), "--query", "hello", "--max", "99999"]),
+                0,
+            )
+        self.assertEqual(seen, [500])
+
     def test_read_path_reports_a_legacy_schema_instead_of_rebuilding(self):
         db = self.data / "mail.sqlite"
         self.data.mkdir(exist_ok=True)

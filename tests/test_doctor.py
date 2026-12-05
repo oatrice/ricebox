@@ -372,6 +372,29 @@ class FtsSyncTests(DoctorFixture):
         check = self.find(self.run_checks(), "sqlite:mail")
         self.assertEqual(check["status"], "ok", check)
 
+    def test_empty_document_is_not_a_false_failure(self):
+        conn = mailindex.connect(self.data / "mail.sqlite")
+        try:
+            mailindex.upsert_message(conn, "a", {"id": "empty", "date": "2026-01-01"}, "gmail-oauth")
+            conn.commit()
+        finally:
+            conn.close()
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "ok", check)
+
+    def test_extra_index_document_fails(self):
+        self.seed_identical()
+        conn = sqlite3.connect(self.data / "mail.sqlite")
+        conn.execute(
+            "INSERT INTO messages_fts(rowid, subject, body, from_addr, to_addr, snippet) "
+            "VALUES (999, 'ghost', '', '', '', '')"
+        )
+        conn.commit()
+        conn.close()
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "fail", check)
+        self.assertIn("index rebuild", check["remedy"])
+
     def test_partially_indexed_messages_warn(self):
         self.seed_identical()
         conn = sqlite3.connect(self.data / "mail.sqlite")

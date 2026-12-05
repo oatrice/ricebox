@@ -1359,11 +1359,13 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
 
 def cmd_gmail_search(args: argparse.Namespace) -> int:
     aliases = resolve_accounts(args.account)
+    # --max is user input; cap it so one call cannot ask Gmail for everything.
+    limit = max(1, min(int(args.max), 500))
     if getattr(args, "local", False):
         accounts = None if args.account == "all" else aliases
         conn = mailindex.connect(args.db, create=False)
         try:
-            rows = mailindex.search(conn, accounts, args.query, args.max)
+            rows = mailindex.search(conn, accounts, args.query, limit)
         finally:
             conn.close()
         ignored = mailindex.unsupported_operators(args.query)
@@ -1379,9 +1381,9 @@ def cmd_gmail_search(args: argparse.Namespace) -> int:
         for alias in aliases:
             _require_configured(alias)
             backend = email_backend(alias)
-            rows.extend(backend["search"](alias, args.query, args.max))
+            rows.extend(backend["search"](alias, args.query, limit))
         rows.sort(key=lambda r: r.get("date", ""), reverse=True)
-        rows = rows[: args.max]
+        rows = rows[:limit]
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
