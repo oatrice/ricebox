@@ -41,7 +41,7 @@ Goal: answer cross-account questions without calling Google for every query.
   index for receipts and invoices.
 - [#4](https://gitlab.com/oatricedev/ricebox/-/work_items/4) Incremental Photos
   index with content hashes and moved-file handling.
-- [#5](https://gitlab.com/oatricedev/ricebox/-/work_items/5) `doctor` command for
+- [x] [#5](https://gitlab.com/oatricedev/ricebox/-/work_items/5) `doctor` command for
   credentials, databases, permissions, and disk.
 
 Exit criteria:

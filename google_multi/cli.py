@@ -1175,6 +1175,19 @@ def cmd_accounts_list(args: argparse.Namespace) -> int:
     return cmd_auth_status(argparse.Namespace(account="all", json=args.json, check=args.check))
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """One read-only health report: credentials, client, DBs, permissions, disk."""
+    from . import doctor
+
+    account = _check_alias(args.account)
+    report = doctor.run_checks(account=account, check=args.check)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(doctor.render_text(report))
+    return 0 if report["healthy"] else 1
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Run the read-only MCP server over stdio."""
     from . import mcp_server
@@ -1508,6 +1521,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     mcp = sub.add_parser("mcp", help="เริ่ม MCP server แบบ stdio (อ่านอย่างเดียว)")
     mcp.set_defaults(func=cmd_mcp)
+
+    doctor_p = sub.add_parser("doctor", help="ตรวจสุขภาพแบบ read-only: credential, DB, สิทธิ์ไฟล์, ดิสก์")
+    doctor_p.add_argument("--account", default="all", help="alias เดียว หรือ all (ค่าเริ่มต้น)")
+    doctor_p.add_argument("--json", action="store_true", help="ผลเป็น JSON")
+    doctor_p.add_argument("--check", action="store_true", help="ยิงตรวจ Gmail แบบ read-only ด้วย (ปกติเป็น offline)")
+    doctor_p.set_defaults(func=cmd_doctor)
 
     gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
     gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)
