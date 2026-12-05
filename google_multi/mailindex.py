@@ -79,8 +79,21 @@ def default_db() -> Path:
 def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     path = Path(db_path).expanduser() if db_path else default_db()
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    try:
+        os.chmod(path, 0o600)  # mail bodies live here: never group/other readable
+    except OSError:
+        pass
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.DatabaseError:
+        pass
     conn.executescript(SCHEMA)
     return conn
 
@@ -256,6 +269,7 @@ def sync_account(
     query: str = "",
     limit: int = 500,
     full: bool = False,
+    commit_every: int = 200,
 ) -> dict[str, Any]:
     """Run the existing read-only remote search and cache its rows."""
     from . import cli  # lazy: cli imports this module
@@ -272,7 +286,7 @@ def sync_account(
         rows = cli.gmail_search(alias, remote_query, limit)
 
     added = updated = 0
-    for row in rows:
+    for processed, row in enumerate(rows, start=1):
         if full:
             try:
                 data = cli.imap_get(alias, row["id"]) if provider == cli.PROVIDER_IMAP else cli.gmail_get(alias, row["id"])
@@ -286,6 +300,10 @@ def sync_account(
             updated += 1
         if full and row.get("attachments"):
             replace_attachments(conn, alias, str(row["id"]), row["attachments"])
+        # Commit in batches so a long sync does not hold one write lock and
+        # readers see progress; the final commit below covers the remainder.
+        if commit_every > 0 and processed % commit_every == 0:
+            conn.commit()
     conn.commit()
     return {
         "account": alias,

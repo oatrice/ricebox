@@ -175,26 +175,49 @@ def save_token(alias: str, tok: dict[str, Any]) -> Path:
 
 
 def load_registry() -> dict[str, dict[str, Any]]:
-    """Read the account registry, accepting both the v1 flat file and v2."""
+    """Read the account registry, accepting both the v1 flat file and v2.
+
+    A corrupt registry raises instead of returning `{}`: the old fallback let
+    the next `register_account` rewrite the file with a single account, losing
+    every other login.
+    """
     if not ACCOUNTS_FILE.exists():
         return {}
-    try:
-        raw = _read_json(ACCOUNTS_FILE)
-    except CliError:
-        return {}
+    raw = _read_json(ACCOUNTS_FILE)
+    if not isinstance(raw, dict):
+        raise CliError(f"ทะเบียนบัญชีไม่ใช่ JSON object: {ACCOUNTS_FILE}")
     if isinstance(raw.get("accounts"), dict):
         return {k: v for k, v in raw["accounts"].items() if isinstance(v, dict)}
     # v1 wrote alias -> entry directly.
-    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+    return {k: v for k, v in raw.items() if isinstance(v, dict) and k != "version"}
 
 
 def save_registry(reg: dict[str, dict[str, Any]]) -> None:
+    """Write the registry atomically, keeping a .bak and top-level metadata.
+
+    Refuses to overwrite a file it cannot parse, so a hand edit never destroys
+    the accounts silently.
+    """
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(CONFIG_DIR, 0o700)
     except OSError:
         pass
-    payload = {"version": REGISTRY_VERSION, "accounts": {k: reg[k] for k in sorted(reg)}}
+    metadata: dict[str, Any] = {}
+    if ACCOUNTS_FILE.exists():
+        try:
+            existing_text = ACCOUNTS_FILE.read_text(encoding="utf-8")
+            existing = json.loads(existing_text)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CliError(
+                f"ทะเบียนเดิมอ่านไม่ได้ ({type(exc).__name__}) — ยังไม่เขียนทับ: {ACCOUNTS_FILE}. "
+                "แก้ JSON หรือย้ายไฟล์ออกก่อน"
+            ) from None
+        if isinstance(existing, dict):
+            metadata = {k: v for k, v in existing.items() if k not in ("version", "accounts")}
+        backup = ACCOUNTS_FILE.with_name(ACCOUNTS_FILE.name + ".bak")
+        _atomic_write(backup, existing_text, 0o600)
+    payload = {**metadata, "version": REGISTRY_VERSION, "accounts": {k: reg[k] for k in sorted(reg)}}
     _atomic_write(ACCOUNTS_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o600)
 
 
@@ -270,9 +293,33 @@ def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challe
         "state": state,
         "access_type": "offline",
         "prompt": "select_account consent",
-        "include_granted_scopes": "true",
+        # No include_granted_scopes: a new login must not inherit a broader
+        # consent from another app and report it as read-only.
     }
     return f"{AUTH_URL}?{urllib.parse.urlencode(params)}"
+
+
+def granted_scopes(tok: dict[str, Any]) -> list[str]:
+    return [scope for scope in str(tok.get("scope") or "").split() if scope]
+
+
+def check_readonly_scope(tok: dict[str, Any]) -> list[str]:
+    """Require every granted scope to be one this tool requested.
+
+    Google may omit `scope` on refresh; then the stored/requested scope is the
+    only evidence, so it is used as-is.
+    """
+    granted = granted_scopes(tok)
+    if not granted:
+        return list(SCOPES)
+    extra = [scope for scope in granted if scope not in SCOPES]
+    if extra:
+        raise CliError(
+            "token ได้สิทธิ์เกิน read-only: "
+            + ", ".join(extra)
+            + " — เพิกถอนสิทธิ์ที่ Google แล้ว login ใหม่ (ต้องมีแค่ gmail.readonly)"
+        )
+    return granted
 
 
 def _post_token(data: dict[str, str]) -> dict[str, Any]:
@@ -336,12 +383,14 @@ def refresh_access_token(client: dict[str, str], tok: dict[str, Any]) -> dict[st
 
 def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
     tok = load_token(alias)
+    check_readonly_scope(tok)
     if tok.get("access_token") and float(tok.get("expiry") or 0) > time.time() + 60:
         return tok["access_token"]
     if not tok.get("refresh_token"):
         raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
     client = client or load_client(None)
     tok = refresh_access_token(client, tok)
+    check_readonly_scope(tok)
     save_token(alias, tok)
     return tok["access_token"]
 
@@ -548,7 +597,8 @@ def gmail_search(alias: str, query: str, max_results: int) -> list[dict[str, Any
 
 
 def gmail_get(alias: str, message_id: str) -> dict[str, Any]:
-    msg = gmail_request(alias, f"/messages/{message_id}", {"format": "full"})
+    safe_id = urllib.parse.quote(str(message_id), safe="")
+    msg = gmail_request(alias, f"/messages/{safe_id}", {"format": "full"})
     out = _summary(alias, msg)
     payload = msg.get("payload", {}) or {}
     out["headers"] = _headers(payload)
@@ -998,15 +1048,16 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
         raise CliError("ไม่ได้รับ authorization code")
 
     tok = exchange_code(client, result["code"], redirect_uri, verifier)
+    granted = check_readonly_scope(tok)
     tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
     tok["alias"] = alias
     tok["email"] = ""
-    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    tok["scope"] = " ".join(granted)
     save_token(alias, tok)
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
     if args.expect_email and email and email.lower() != args.expect_email.lower():
         print(f"คำเตือน: alias '{alias}' ผูกกับ {email} ไม่ตรงกับ --expect-email", file=sys.stderr)
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
@@ -1029,14 +1080,15 @@ def cmd_auth_complete(args: argparse.Namespace) -> int:
         raise CliError("URL ไม่มี authorization code")
     client = load_client(args.client_secret)
     tok = exchange_code(client, code, pending["redirect_uri"], pending["verifier"])
+    granted = check_readonly_scope(tok)
     tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
     tok["alias"] = alias
-    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    tok["scope"] = " ".join(granted)
     save_token(alias, tok)
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
     try:
         pending_path.unlink()
     except OSError:
