@@ -185,6 +185,24 @@ class DatabaseHardeningTests(Base):
         finally:
             pconn.close()
 
+    def test_reader_on_a_second_connection_is_not_locked_during_a_write(self):
+        path = self.data / "mail.sqlite"
+        writer = mailindex.connect(path)
+        reader = mailindex.connect(path)
+        try:
+            writer.execute(
+                "INSERT INTO messages (account, id, date, from_addr, subject, snippet, body, size, provider) "
+                "VALUES ('a','m1','2026-01-01','x@example.com','s','sn','body',4,'gmail-oauth')"
+            )
+            # Uncommitted writer + a second reader: WAL + busy_timeout must not raise.
+            self.assertEqual(mailindex.search(reader, None, "", 10), [])
+            writer.commit()
+            self.assertEqual([row["id"] for row in mailindex.search(reader, None, "", 10)], ["m1"])
+            self.assertEqual(reader.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        finally:
+            writer.close()
+            reader.close()
+
     def test_sync_commits_in_batches_and_keeps_every_row(self):
         rows = [
             {"id": f"m{i}", "date": "2026-01-01", "from": "a@x.com", "subject": "s", "snippet": "sn"}
