@@ -345,6 +345,50 @@ class FtsSyncTests(DoctorFixture):
         finally:
             conn.close()
 
+    def seed_identical(self) -> None:
+        conn = mailindex.connect(self.data / "mail.sqlite")
+        try:
+            for i in range(2):
+                mailindex.upsert_message(
+                    conn,
+                    "a",
+                    {
+                        "id": f"same{i}",
+                        "date": "2026-01-01",
+                        "from": "a@x.com",
+                        "subject": "hello",
+                        "snippet": "hello world",
+                        "body": "hello world hello",
+                        "size": 17,
+                    },
+                    "gmail-oauth",
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_repeated_words_are_not_a_false_warning(self):
+        self.seed_identical()
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "ok", check)
+
+    def test_partially_indexed_messages_warn(self):
+        self.seed_identical()
+        conn = sqlite3.connect(self.data / "mail.sqlite")
+        row = conn.execute(
+            "SELECT rowid, subject, body, from_addr, to_addr, snippet FROM messages ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO messages_fts(messages_fts, rowid, subject, body, from_addr, to_addr, snippet) "
+            "VALUES('delete', ?, ?, ?, ?, ?, ?)",
+            tuple(row),
+        )
+        conn.commit()
+        conn.close()
+        check = self.find(self.run_checks(), "sqlite:mail")
+        self.assertEqual(check["status"], "warn", check)
+        self.assertIn("index rebuild", check["remedy"])
+
     def test_desynced_fts_is_reported_and_rebuild_repairs_it(self):
         self.seed_messages()
         conn = sqlite3.connect(self.data / "mail.sqlite")

@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 133 tests
+python3 -m unittest discover -s tests -v     # 135 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.

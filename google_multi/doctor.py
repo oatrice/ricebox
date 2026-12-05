@@ -344,13 +344,17 @@ def _check_sqlite(
             if label == "mail" and {"messages", "messages_fts"} <= tables:
                 fts_total = int(conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0])
                 try:
-                    # The FTS table is external-content, so COUNT(*) on it reports
-                    # the content rows; fts5vocab reads the actual index instead.
+                    # External-content FTS reports content rows for COUNT(*), so
+                    # read the index itself. 'instance' is one row per term
+                    # occurrence; DISTINCT doc is the number of indexed messages
+                    # ('row' would count unique terms, not documents).
                     conn.execute(
                         "CREATE VIRTUAL TABLE temp.fts_doctor USING "
-                        "fts5vocab(main,'messages_fts','row')"
+                        "fts5vocab(main,'messages_fts','instance')"
                     )
-                    fts_docs = int(conn.execute("SELECT COUNT(*) FROM temp.fts_doctor").fetchone()[0])
+                    fts_docs = int(
+                        conn.execute("SELECT COUNT(DISTINCT doc) FROM temp.fts_doctor").fetchone()[0]
+                    )
                     conn.execute("DROP TABLE temp.fts_doctor")
                 except sqlite3.DatabaseError:
                     fts_docs = None
