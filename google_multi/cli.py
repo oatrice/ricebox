@@ -1,0 +1,1288 @@
+#!/usr/bin/env python3
+"""google-multi - read-only, per-account Google CLI (stdlib only).
+
+Design rules:
+- Only the gmail.readonly scope is requested.
+- Tokens live outside any repo, one file per alias, mode 600.
+- Tokens and client secrets are never printed.
+- Every command takes --account <alias> or --account all; results carry the alias.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import email
+import email.header
+import email.utils
+import hashlib
+import html
+import imaplib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any, Iterable
+
+from . import photos
+
+APP = "google-multi"
+CONFIG_DIR = Path(os.environ.get("GOOGLE_MULTI_CONFIG", Path.home() / ".config" / "google-multi-agent"))
+TOKENS_DIR = CONFIG_DIR / "tokens"
+PENDING_DIR = CONFIG_DIR / "pending"
+DEFAULT_CLIENT = CONFIG_DIR / "client_secret.json"
+
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
+SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+SCOPES = [SCOPE]
+
+IMAP_HOST = "imap.gmail.com"
+IMAP_PORT = 993
+ACCOUNTS_FILE = CONFIG_DIR / "accounts.json"
+
+ALIAS_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+HEADER_WANTED = ("From", "To", "Cc", "Date", "Subject", "Message-ID")
+
+
+class CliError(Exception):
+    """A user-facing error. Never contains token material."""
+
+
+# --------------------------------------------------------------------------
+# small helpers
+
+
+def _atomic_write(path: Path, data: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    os.chmod(path, mode)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        with path.open(encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        raise CliError(f"ไม่พบไฟล์: {path}") from None
+    except json.JSONDecodeError as exc:
+        raise CliError(f"ไฟล์ JSON เสียหาย: {path} ({exc.msg})") from None
+
+
+def _mode_ok(path: Path) -> bool:
+    try:
+        return stat.S_IMODE(path.stat().st_mode) == 0o600
+    except OSError:
+        return False
+
+
+def _check_alias(alias: str) -> str:
+    if alias == "all":
+        return alias
+    if not ALIAS_RE.match(alias):
+        raise CliError("alias ต้องเป็น a-z, 0-9, จุด, ขีดกลาง หรือขีดล่าง และเริ่มด้วย a-z/0-9")
+    return alias
+
+
+# --------------------------------------------------------------------------
+# OAuth client + token store
+
+
+def load_client(path: str | None) -> dict[str, str]:
+    candidate = Path(path).expanduser() if path else Path(os.environ.get("GOOGLE_MULTI_CLIENT", DEFAULT_CLIENT))
+    if not candidate.exists():
+        raise CliError(
+            f"ไม่พบ OAuth client ที่ {candidate}\n"
+            "สร้าง Desktop OAuth client ใน Google Cloud แล้ววางไฟล์ JSON ที่ path นี้ "
+            "หรือส่ง path ด้วย --client-secret"
+        )
+    raw = _read_json(candidate)
+    try:
+        mode = stat.S_IMODE(candidate.stat().st_mode)
+        if mode & 0o077:
+            print(f"คำเตือน: {candidate} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
+    except OSError:
+        pass
+    block = raw.get("installed") or raw.get("web") or raw
+    client_id = block.get("client_id")
+    client_secret = block.get("client_secret")
+    if not client_id or not client_secret:
+        raise CliError(f"ไฟล์ {candidate} ไม่มี client_id/client_secret")
+    if "web" in raw:
+        raise CliError("ไฟล์นี้เป็น Web application client; ต้องใช้ประเภท Desktop app")
+    return {"client_id": client_id, "client_secret": client_secret, "path": str(candidate)}
+
+
+def token_path(alias: str) -> Path:
+    return TOKENS_DIR / f"{alias}.json"
+
+
+def load_token(alias: str) -> dict[str, Any]:
+    path = token_path(alias)
+    if not path.exists():
+        raise CliError(f"ยังไม่ได้ login บัญชี '{alias}' — รัน: google-multi auth login --account {alias}")
+    tok = _read_json(path)
+    if not tok.get("refresh_token") and not tok.get("access_token"):
+        raise CliError(f"token ของ '{alias}' ไม่สมบูรณ์ — login ใหม่")
+    return tok
+
+
+def save_token(alias: str, tok: dict[str, Any]) -> Path:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+    path = token_path(alias)
+    _atomic_write(path, json.dumps(tok, indent=2, ensure_ascii=False) + "\n", 0o600)
+    return path
+
+
+def load_registry() -> dict[str, dict[str, Any]]:
+    if not ACCOUNTS_FILE.exists():
+        return {}
+    try:
+        raw = _read_json(ACCOUNTS_FILE)
+    except CliError:
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def save_registry(reg: dict[str, dict[str, Any]]) -> None:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+    _atomic_write(ACCOUNTS_FILE, json.dumps(reg, indent=2, ensure_ascii=False) + "\n", 0o600)
+
+
+def configured_aliases() -> list[str]:
+    aliases: set[str] = set()
+    if TOKENS_DIR.exists():
+        aliases.update(p.stem for p in TOKENS_DIR.glob("*.json") if p.is_file())
+    aliases.update(load_registry())
+    return sorted(aliases)
+
+
+def account_transport(alias: str) -> str:
+    entry = load_registry().get(alias)
+    if entry and entry.get("transport") == "imap":
+        return "imap"
+    return "oauth"
+
+
+def resolve_accounts(account: str) -> list[str]:
+    account = _check_alias(account)
+    if account != "all":
+        return [account]
+    aliases = configured_aliases()
+    if not aliases:
+        raise CliError("ยังไม่มีบัญชีที่ login — รัน auth login ก่อน")
+    return aliases
+
+
+# --------------------------------------------------------------------------
+# PKCE + OAuth
+
+
+def _pkce() -> tuple[str, str]:
+    verifier = base64.urlsafe_b64encode(secrets.token_bytes(48)).decode().rstrip("=")
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    return verifier, challenge
+
+
+def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challenge: str) -> str:
+    params = {
+        "client_id": client["client_id"],
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": " ".join(SCOPES),
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "state": state,
+        "access_type": "offline",
+        "prompt": "consent",
+        "include_granted_scopes": "true",
+    }
+    return f"{AUTH_URL}?{urllib.parse.urlencode(params)}"
+
+
+def _post_token(data: dict[str, str]) -> dict[str, Any]:
+    body = urllib.parse.urlencode(data).encode()
+    req = urllib.request.Request(TOKEN_URL, data=body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        payload: dict[str, Any] = {}
+        try:
+            payload = json.loads(exc.read().decode())
+        except Exception:
+            pass
+        err = payload.get("error", f"http_{exc.code}")
+        if err == "invalid_grant":
+            raise CliError(
+                "Google ปฏิเสธ token (invalid_grant): refresh token หมดอายุ/ถูกเพิกถอน "
+                "หรือบัญชีถูกถอดจาก Test users — โหมด Testing ให้ token อายุ 7 วัน; "
+                "รัน auth login --account <alias> ใหม่"
+            ) from None
+        msg = payload.get("error_description") or err
+        raise CliError(f"แลก token ไม่สำเร็จ: {msg}") from None
+    except urllib.error.URLError as exc:
+        raise CliError(f"เชื่อมต่อ Google ไม่ได้: {exc.reason}") from None
+
+
+def exchange_code(client: dict[str, str], code: str, redirect_uri: str, verifier: str) -> dict[str, Any]:
+    return _post_token(
+        {
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+            "code": code,
+            "code_verifier": verifier,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        }
+    )
+
+
+def refresh_access_token(client: dict[str, str], tok: dict[str, Any]) -> dict[str, Any]:
+    refreshed = _post_token(
+        {
+            "client_id": client["client_id"],
+            "client_secret": client["client_secret"],
+            "refresh_token": tok["refresh_token"],
+            "grant_type": "refresh_token",
+        }
+    )
+    tok.update(
+        {
+            "access_token": refreshed["access_token"],
+            "expiry": time.time() + int(refreshed.get("expires_in", 3600)),
+            "scope": refreshed.get("scope", tok.get("scope", " ".join(SCOPES))),
+        }
+    )
+    if refreshed.get("refresh_token"):
+        tok["refresh_token"] = refreshed["refresh_token"]
+    return tok
+
+
+def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
+    tok = load_token(alias)
+    if tok.get("access_token") and float(tok.get("expiry") or 0) > time.time() + 60:
+        return tok["access_token"]
+    if not tok.get("refresh_token"):
+        raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
+    client = client or load_client(None)
+    tok = refresh_access_token(client, tok)
+    save_token(alias, tok)
+    return tok["access_token"]
+
+
+# --------------------------------------------------------------------------
+# HTTP / Gmail
+
+
+def _api_error(exc: urllib.error.HTTPError) -> CliError:
+    detail = ""
+    reason = ""
+    try:
+        payload = json.loads(exc.read().decode())
+        err = payload.get("error", {})
+        detail = err.get("message", "")
+        errors = err.get("errors") or []
+        if errors:
+            reason = errors[0].get("reason", "")
+    except Exception:
+        pass
+    if exc.code == 401:
+        return CliError("Google ตอบ 401: token ใช้ไม่ได้ — login ใหม่")
+    if exc.code == 403 and reason in {"accessNotConfigured", "SERVICE_DISABLED"}:
+        return CliError("Gmail API ยังไม่เปิดในโปรเจกต์ — เปิดที่ APIs & Services > Library")
+    if exc.code == 403:
+        return CliError(f"Google ตอบ 403: {detail or 'ไม่มีสิทธิ์ (ตรวจ scope/Test users)'}")
+    if exc.code == 404:
+        return CliError("ไม่พบข้อความ/เธรดนี้ในบัญชีที่เลือก")
+    if exc.code == 429:
+        return CliError("ชน quota ชั่วคราว (429) — ลองใหม่ภายหลัง")
+    if exc.code >= 500:
+        return CliError(f"Google ผิดพลาดชั่วคราว ({exc.code}) — ลองใหม่")
+    return CliError(f"Google API error {exc.code}: {detail or 'unknown'}")
+
+
+def gmail_request(alias: str, path: str, params: dict[str, Any] | None = None, retries: int = 2) -> dict[str, Any]:
+    client = load_client(None)
+    url = f"{GMAIL_API}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    last: Exception | None = None
+    for attempt in range(retries + 1):
+        token = access_token_for(alias, client)
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                # force one refresh and retry
+                tok = load_token(alias)
+                if tok.get("refresh_token"):
+                    tok["expiry"] = 0
+                    save_token(alias, refresh_access_token(client, tok))
+                    continue
+            if exc.code == 429 and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                last = exc
+                continue
+            raise _api_error(exc) from None
+        except urllib.error.URLError as exc:
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                last = exc
+                continue
+            raise CliError(f"เชื่อมต่อ Gmail ไม่ได้: {exc.reason}") from None
+    raise CliError(f"เรียก Gmail ไม่สำเร็จหลังลองซ้ำ: {last}")
+
+
+def _headers(payload: dict[str, Any]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for h in payload.get("headers", []) or []:
+        name = h.get("name", "")
+        if name in HEADER_WANTED and name not in out:
+            out[name] = h.get("value", "")
+    return out
+
+
+def _b64(data: str) -> str:
+    return base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", "replace")
+
+
+def _plain_parts(payload: dict[str, Any]) -> Iterable[str]:
+    mime = payload.get("mimeType", "")
+    body = payload.get("body", {}) or {}
+    if mime.startswith("text/plain") and body.get("data"):
+        yield _b64(body["data"])
+    for part in payload.get("parts") or []:
+        yield from _plain_parts(part)
+
+
+def _html_to_text(raw: str) -> str:
+    raw = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>", "\n", raw)
+    raw = re.sub(r"(?i)</p\s*>", "\n\n", raw)
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    raw = html.unescape(raw)
+    raw = re.sub(r"[ \t]+", " ", raw)
+    return re.sub(r"\n{3,}", "\n\n", raw).strip()
+
+
+def _body_text(payload: dict[str, Any]) -> str:
+    texts = [t for t in _plain_parts(payload) if t.strip()]
+    if texts:
+        return "\n\n".join(texts).strip()
+    for part in [payload] + list(payload.get("parts") or []):
+        body = part.get("body", {}) or {}
+        if part.get("mimeType", "").startswith("text/html") and body.get("data"):
+            return _html_to_text(_b64(body["data"]))
+    return ""
+
+
+def _iso(ms: str | int | None) -> str:
+    if not ms:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(ms) / 1000))
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
+def _summary(alias: str, msg: dict[str, Any]) -> dict[str, Any]:
+    payload = msg.get("payload", {}) or {}
+    h = _headers(payload)
+    return {
+        "account": alias,
+        "id": msg.get("id", ""),
+        "threadId": msg.get("threadId", ""),
+        "date": _iso(msg.get("internalDate")),
+        "from": h.get("From", ""),
+        "to": h.get("To", ""),
+        "subject": h.get("Subject", ""),
+        "snippet": msg.get("snippet", ""),
+    }
+
+
+def gmail_search(alias: str, query: str, max_results: int) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    page_token: str | None = None
+    while len(rows) < max_results:
+        page = gmail_request(alias, "/messages", {"q": query, "maxResults": min(100, max_results - len(rows)), "pageToken": page_token})
+        ids = page.get("messages") or []
+        for item in ids:
+            if len(rows) >= max_results:
+                break
+            full = gmail_request(
+                alias,
+                f"/messages/{item['id']}",
+                {"format": "metadata", "metadataHeaders": list(HEADER_WANTED)},
+            )
+            rows.append(_summary(alias, full))
+        page_token = page.get("nextPageToken")
+        if not page_token or not ids:
+            break
+    return rows
+
+
+def gmail_get(alias: str, message_id: str) -> dict[str, Any]:
+    msg = gmail_request(alias, f"/messages/{message_id}", {"format": "full"})
+    out = _summary(alias, msg)
+    out["headers"] = _headers(msg.get("payload", {}) or {})
+    out["body"] = _body_text(msg.get("payload", {}) or {})
+    return out
+
+
+def gmail_thread(alias: str, thread_id: str) -> dict[str, Any]:
+    thread = gmail_request(alias, f"/threads/{thread_id}", {"format": "full"})
+    msgs = sorted(thread.get("messages") or [], key=lambda m: int(m.get("internalDate", 0)))
+    out_msgs = []
+    for m in msgs:
+        item = _summary(alias, m)
+        item["body"] = _body_text(m.get("payload", {}) or {})
+        out_msgs.append(item)
+    return {"account": alias, "id": thread.get("id", thread_id), "messages": out_msgs}
+
+
+# --------------------------------------------------------------------------
+# auth commands
+
+
+# --------------------------------------------------------------------------
+# IMAP backend (app password; read-only: EXAMINE + UID SEARCH/FETCH only)
+
+
+def _imap_password(entry: dict[str, Any]) -> str:
+    path = Path(str(entry.get("passwordFile", ""))).expanduser()
+    if not path.exists():
+        raise CliError(f"ไม่พบไฟล์ app password: {path} — ขอรหัสใหม่หรือ auth app-password ใหม่")
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            print(f"คำเตือน: {path} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
+    except OSError:
+        pass
+    value = path.read_text(encoding="utf-8").strip()
+    if not value:
+        raise CliError(f"ไฟล์ app password ว่าง: {path}")
+    # Google shows app passwords with spaces; they are cosmetic.
+    compact = re.sub(r"\s+", "", value)
+    if len(compact) == 16 and compact.isalnum():
+        return compact
+    return value
+
+
+def _imap_connect(entry: dict[str, Any]) -> imaplib.IMAP4_SSL:
+    addr = str(entry.get("email", "")).strip()
+    if not addr:
+        raise CliError("บัญชีนี้ไม่มีอีเมลในทะเบียน — รัน auth app-password ใหม่")
+    try:
+        conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=30)  # type: ignore[call-arg]
+    except TypeError:
+        conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT)
+    try:
+        conn.login(addr, _imap_password(entry))
+    except imaplib.IMAP4.error as exc:
+        raise CliError(
+            f"ล็อกอิน IMAP ไม่สำเร็จสำหรับ {addr}: {exc}. "
+            "ตรวจว่าใช้ App password (16 ตัว) ไม่ใช่รหัสผ่านปกติ และเปิด IMAP ใน Gmail Settings"
+        ) from None
+    return conn
+
+
+def _imap_mailboxes(conn: imaplib.IMAP4_SSL) -> dict[str, str]:
+    boxes: dict[str, str] = {}
+    try:
+        _typ, data = conn.list()
+    except imaplib.IMAP4.error:
+        data = []
+    for raw in data or []:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        match = re.search(r'"((?:[^"\\]|\\.)*)"\s*$', line)
+        if not match:
+            continue
+        name = match.group(1).replace('\\"', '"')
+        if "\\All" in line:
+            boxes["all"] = name
+        elif "\\Junk" in line:
+            boxes["spam"] = name
+        elif "\\Trash" in line:
+            boxes["trash"] = name
+    boxes.setdefault("all", "[Gmail]/All Mail")
+    return boxes
+
+
+def _imap_select(conn: imaplib.IMAP4_SSL, mailbox: str) -> int:
+    typ, data = conn.select(f'"{mailbox}"', readonly=True)
+    if typ != "OK":
+        raise CliError(f"เปิดโฟลเดอร์ {mailbox} แบบอ่านอย่างเดียวไม่ได้: {data!r}")
+    try:
+        return int(data[0] or 0)
+    except (TypeError, ValueError, IndexError):
+        return 0
+
+
+def _imap_quote(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _imap_search(conn: imaplib.IMAP4_SSL, query: str) -> list[bytes]:
+    if re.search(r"in:(anywhere|spam|trash)", query, re.I):
+        raise CliError("ตัวกรอง in:anywhere/in:spam/in:trash ยังไม่รองรับกับ IMAP — ค้นใน All Mail แทน")
+    if query.isascii():
+        typ, data = conn.uid("SEARCH", "X-GM-RAW", _imap_quote(query))
+    else:
+        typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", "X-GM-RAW", _imap_quote(query).encode("utf-8"))
+    if typ != "OK":
+        raise CliError(f"ค้นหา IMAP ไม่สำเร็จ: {data!r}")
+    return [u for u in (data[0] or b"").split() if u]
+
+
+def _imap_literal(data: Any) -> list[bytes]:
+    out: list[bytes] = []
+    for item in data or []:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            out.append(bytes(item[1]))
+    return out
+
+
+def _imap_scalars(data: Any) -> bytes:
+    parts = [x for x in (data or []) if isinstance(x, (bytes, bytearray))]
+    return b" ".join(bytes(x) for x in parts)
+
+
+def _hdr_text(raw: bytes) -> str:
+    try:
+        return str(email.header.make_header(email.header.decode_header(raw)))
+    except Exception:
+        return raw.decode("utf-8", "replace")
+
+
+def _msg_headers(msg: email.message.Message) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for name in HEADER_WANTED:
+        if msg.get(name):
+            out[name] = _hdr_text(str(msg.get(name)).encode("utf-8", "replace"))
+    return out
+
+
+def _msg_text(msg: email.message.Message) -> str:
+    plain: list[str] = []
+    htmls: list[str] = []
+    for part in msg.walk():
+        ctype = part.get_content_type()
+        if part.get_content_maintype() == "multipart" or part.get_filename():
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            continue
+        charset = part.get_content_charset() or "utf-8"
+        try:
+            text = payload.decode(charset, "replace")
+        except LookupError:
+            text = payload.decode("utf-8", "replace")
+        if ctype == "text/plain":
+            plain.append(text)
+        elif ctype == "text/html":
+            htmls.append(text)
+    if plain:
+        return "\n\n".join(t.strip() for t in plain if t.strip()).strip()
+    if htmls:
+        return _html_to_text("\n".join(htmls)).strip()
+    return ""
+
+
+def _internaldate_iso(raw: str) -> str:
+    try:
+        from datetime import datetime, timezone
+
+        return datetime.strptime(raw, "%d-%b-%Y %H:%M:%S %z").astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except Exception:
+        return ""
+
+
+def _snippet_from(raw: bytes) -> str:
+    text = raw.decode("utf-8", "replace")
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()[:240]
+
+
+def imap_search(alias: str, query: str, max_results: int) -> list[dict[str, Any]]:
+    entry = load_registry()[alias]
+    conn = _imap_connect(entry)
+    try:
+        boxes = _imap_mailboxes(conn)
+        _imap_select(conn, boxes["all"])
+        uids = _imap_search(conn, query)
+        uids = uids[-max_results:]
+        rows: list[dict[str, Any]] = []
+        for uid in reversed(uids):
+            typ, data = conn.uid(
+                "FETCH",
+                uid,
+                "(INTERNALDATE X-GM-MSGID X-GM-THRID "
+                "BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.2048>)",
+            )
+            if typ != "OK":
+                continue
+            scalars = _imap_scalars(data).decode("utf-8", "replace")
+            literals = _imap_literal(data)
+            headers = {}
+            if literals:
+                try:
+                    headers = _msg_headers(email.message_from_bytes(literals[0]))
+                except Exception:
+                    headers = {}
+            msgid = re.search(r"X-GM-MSGID (\d+)", scalars)
+            thrid = re.search(r"X-GM-THRID (\d+)", scalars)
+            idate = re.search(r'INTERNALDATE "([^"]+)"', scalars)
+            rows.append(
+                {
+                    "account": alias,
+                    "id": msgid.group(1) if msgid else uid.decode(),
+                    "threadId": thrid.group(1) if thrid else "",
+                    "date": _internaldate_iso(idate.group(1)) if idate else "",
+                    "from": headers.get("From", ""),
+                    "to": headers.get("To", ""),
+                    "subject": headers.get("Subject", ""),
+                    "snippet": _snippet_from(literals[1]) if len(literals) > 1 else "",
+                }
+            )
+        return rows
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def imap_get(alias: str, msgid: str) -> dict[str, Any]:
+    entry = load_registry()[alias]
+    conn = _imap_connect(entry)
+    try:
+        boxes = _imap_mailboxes(conn)
+        for key in ("all", "spam", "trash"):
+            mailbox = boxes.get(key)
+            if not mailbox:
+                continue
+            _imap_select(conn, mailbox)
+            typ, data = conn.uid("SEARCH", "X-GM-MSGID", str(int(msgid)))
+            if typ != "OK" or not (data and data[0]):
+                continue
+            uid = (data[0] or b"").split()[0]
+            typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+            literals = _imap_literal(data)
+            if typ != "OK" or not literals:
+                continue
+            msg = email.message_from_bytes(literals[0])
+            out = {
+                "account": alias,
+                "id": msgid,
+                "threadId": str(int(msg.get("X-GM-THRID", "0") or 0)) if msg.get("X-GM-THRID") else "",
+                "date": _internaldate_iso("") or _hdr_text(str(msg.get("Date", "")).encode()),
+                "from": _msg_headers(msg).get("From", ""),
+                "to": _msg_headers(msg).get("To", ""),
+                "subject": _msg_headers(msg).get("Subject", ""),
+                "mailbox": mailbox,
+                "headers": _msg_headers(msg),
+                "body": _msg_text(msg),
+            }
+            return out
+        raise CliError("ไม่พบข้อความนี้ในบัญชีที่เลือก")
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+def imap_thread(alias: str, thread_id: str) -> dict[str, Any]:
+    entry = load_registry()[alias]
+    conn = _imap_connect(entry)
+    try:
+        boxes = _imap_mailboxes(conn)
+        _imap_select(conn, boxes["all"])
+        typ, data = conn.uid("SEARCH", "X-GM-THRID", str(int(thread_id)))
+        uids = [u for u in (data[0] or b"").split()] if typ == "OK" else []
+        messages = []
+        for uid in uids:
+            typ, data = conn.uid("FETCH", uid, "(BODY.PEEK[])")
+            literals = _imap_literal(data)
+            if typ != "OK" or not literals:
+                continue
+            msg = email.message_from_bytes(literals[0])
+            headers = _msg_headers(msg)
+            messages.append(
+                {
+                    "account": alias,
+                    "id": str(msg.get("X-GM-MSGID", "")),
+                    "threadId": str(thread_id),
+                    "date": _hdr_text(str(msg.get("Date", "")).encode()),
+                    "from": headers.get("From", ""),
+                    "to": headers.get("To", ""),
+                    "subject": headers.get("Subject", ""),
+                    "body": _msg_text(msg),
+                }
+            )
+        if not messages:
+            raise CliError("ไม่พบเธรดนี้ในบัญชีที่เลือก")
+        messages.sort(key=lambda m: m.get("date", ""))
+        return {"account": alias, "id": thread_id, "messages": messages}
+    finally:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------
+# auth commands
+
+
+def _identity(alias: str) -> str:
+    try:
+        prof = gmail_request(alias, "/profile")
+        return prof.get("emailAddress", "")
+    except CliError:
+        return ""
+
+
+def _safe_identity(alias: str) -> str:
+    try:
+        return _identity(alias)
+    except Exception:
+        return ""
+
+
+def cmd_auth_login(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("--account all ใช้กับการอ่านเท่านั้น; login ต้องระบุ alias")
+    client = load_client(args.client_secret)
+    verifier, challenge = _pkce()
+    state = secrets.token_urlsafe(24)
+
+    if args.no_wait:
+        redirect_uri = f"http://127.0.0.1:{args.port}/"
+        url = build_auth_url(client, redirect_uri, state, challenge)
+        _atomic_write(
+            PENDING_DIR / f"{alias}.json",
+            json.dumps({"state": state, "verifier": verifier, "redirect_uri": redirect_uri, "created": time.time()}) + "\n",
+            0o600,
+        )
+        print(f"เปิด URL นี้ในเบราว์เซอร์ของเครื่องนี้ (พอร์ต {args.port} ต้องว่าง):\n\n{url}\n")
+        print(f"หลัง Google redirect กลับ ให้รัน:\n  google-multi auth complete --account {alias} --url '<URL จาก address bar>'")
+        return 0
+
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", args.port))
+    port = probe.getsockname()[1]
+    redirect_uri = f"http://127.0.0.1:{port}/"
+    url = build_auth_url(client, redirect_uri, state, challenge)
+    result: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_: Any) -> None:  # silence
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if qs.get("state", [""])[0] != state:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"state mismatch")
+                return
+            result["code"] = qs.get("code", [""])[0]
+            result["error"] = qs.get("error", [""])[0]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("<h2>เชื่อมต่อบัญชีแล้ว — ปิดหน้านี้ได้</h2>".encode())
+
+    server = HTTPServer(("127.0.0.1", port), Handler)
+    server.timeout = args.timeout
+    print(f"เปิด URL นี้เพื่ออนุญาต (รอสูงสุด {args.timeout} วินาที):\n\n{url}\n")
+    if args.open:
+        webbrowser.open(url)
+    deadline = time.time() + args.timeout
+    while not result and time.time() < deadline:
+        server.handle_request()
+    if not result:
+        raise CliError("หมดเวลารอการอนุญาต — ลองใหม่ (หรือใช้ --no-wait)")
+    if result.get("error"):
+        raise CliError(f"Google คืน error: {result['error']}")
+    if not result.get("code"):
+        raise CliError("ไม่ได้รับ authorization code")
+
+    tok = exchange_code(client, result["code"], redirect_uri, verifier)
+    tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
+    tok["alias"] = alias
+    tok["email"] = ""
+    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    save_token(alias, tok)
+    email = _safe_identity(alias)
+    tok["email"] = email
+    save_token(alias, tok)
+    if args.expect_email and email and email.lower() != args.expect_email.lower():
+        print(f"คำเตือน: alias '{alias}' ผูกกับ {email} ไม่ตรงกับ --expect-email", file=sys.stderr)
+    print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    return 0
+
+
+def cmd_auth_complete(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    pending_path = PENDING_DIR / f"{alias}.json"
+    pending = _read_json(pending_path)
+    parsed = urllib.parse.urlparse(args.url)
+    qs = urllib.parse.parse_qs(parsed.query)
+    if qs.get("state", [""])[0] != pending.get("state"):
+        raise CliError("state ไม่ตรงกับที่เริ่มไว้ — เริ่ม auth login ใหม่")
+    if qs.get("error"):
+        raise CliError(f"Google คืน error: {qs['error'][0]}")
+    code = qs.get("code", [""])[0]
+    if not code:
+        raise CliError("URL ไม่มี authorization code")
+    client = load_client(args.client_secret)
+    tok = exchange_code(client, code, pending["redirect_uri"], pending["verifier"])
+    tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
+    tok["alias"] = alias
+    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    save_token(alias, tok)
+    email = _safe_identity(alias)
+    tok["email"] = email
+    save_token(alias, tok)
+    try:
+        pending_path.unlink()
+    except OSError:
+        pass
+    print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    return 0
+
+
+def cmd_auth_app_password(args: argparse.Namespace) -> int:
+    """Register an IMAP account using a Gmail app password kept outside the repo."""
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("--account all ใช้กับการอ่านเท่านั้น; ลงทะเบียนต้องระบุ alias")
+    if not args.email:
+        raise CliError("ต้องระบุ --email ของบัญชีนี้")
+    path = Path(args.password_file).expanduser()
+    if not path.exists():
+        raise CliError(f"ไม่พบไฟล์รหัสผ่าน: {path}")
+    entry = {"transport": "imap", "email": args.email.strip(), "passwordFile": str(path), "created": time.time()}
+    token = _imap_connect(entry)
+    try:
+        boxes = _imap_mailboxes(token)
+        count = _imap_select(token, boxes["all"])
+    finally:
+        try:
+            token.logout()
+        except Exception:
+            pass
+    registry = load_registry()
+    registry[alias] = entry
+    save_registry(registry)
+    print(f"เชื่อมต่อ IMAP แล้ว: {alias} ({entry['email']}) — All Mail {count} ข้อความ, อ่านอย่างเดียว")
+    print(f"ทะเบียน: {ACCOUNTS_FILE} (เก็บแค่ path ของรหัสผ่าน ไม่คัดลอกตัวรหัส)")
+    return 0
+
+
+def cmd_auth_status(args: argparse.Namespace) -> int:
+    aliases = configured_aliases() if args.account == "all" else resolve_accounts(args.account)
+    rows = []
+    for alias in aliases:
+        if account_transport(alias) == "imap":
+            entry = load_registry().get(alias, {})
+            pw = Path(str(entry.get("passwordFile", ""))).expanduser()
+            rows.append(
+                {
+                    "account": alias,
+                    "email": entry.get("email", ""),
+                    "status": "imap" if pw.exists() else "missing-password",
+                    "transport": "imap",
+                    "tokenFile": str(pw),
+                    "mode": oct(stat.S_IMODE(pw.stat().st_mode)) if pw.exists() else "",
+                    "private": _mode_ok(pw) if pw.exists() else False,
+                    "expires": "never (app password)",
+                }
+            )
+            continue
+        path = token_path(alias)
+        if not path.exists():
+            rows.append({"account": alias, "email": "", "status": "missing", "tokenFile": str(path)})
+            continue
+        tok = load_token(alias)
+        expiry = float(tok.get("expiry") or 0)
+        if tok.get("refresh_token"):
+            status = "ok" if expiry > time.time() or tok.get("refresh_token") else "expired"
+        else:
+            status = "ok" if expiry > time.time() else "expired"
+        rows.append(
+            {
+                "account": alias,
+                "email": tok.get("email", ""),
+                "status": status,
+                "scope": tok.get("scope", ""),
+                "tokenFile": str(path),
+                "mode": oct(stat.S_IMODE(path.stat().st_mode)),
+                "private": _mode_ok(path),
+                "expires": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expiry)) if expiry else "",
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("ยังไม่มีบัญชี — รัน auth login --account <alias>")
+        return 0
+    for r in rows:
+        print(f"{r['account']:<16} {r['email'] or '-':<30} {r['status']:<8} {r['mode']} {r['tokenFile']}")
+    return 0
+
+
+def cmd_auth_logout(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("logout ต้องระบุ alias เดียว")
+    registry = load_registry()
+    if alias in registry:
+        del registry[alias]
+        save_registry(registry)
+        print(f"ถอดบัญชี IMAP '{alias}' ออกจากทะเบียนแล้ว (ไฟล์รหัสผ่านยังอยู่ — ลบเองได้ถ้าต้องการ)")
+        return 0
+    path = token_path(alias)
+    if not path.exists():
+        print(f"ไม่มี token ของ '{alias}'")
+        return 0
+    path.unlink()
+    print(f"ลบ token ของ '{alias}' แล้ว (ไม่ได้เพิกถอนที่ Google — ทำได้ที่ My Account > Security)")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# gmail commands
+
+
+def cmd_gmail_search(args: argparse.Namespace) -> int:
+    aliases = resolve_accounts(args.account)
+    rows: list[dict[str, Any]] = []
+    for alias in aliases:
+        if account_transport(alias) == "imap":
+            rows.extend(imap_search(alias, args.query, args.max))
+        else:
+            rows.extend(gmail_search(alias, args.query, args.max))
+    rows.sort(key=lambda r: r.get("date", ""), reverse=True)
+    rows = rows[: args.max]
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print(f"ไม่พบข้อความสำหรับ: {args.query}")
+        return 0
+    for r in rows:
+        print(f"[{r['account']}] {r['date'][:10]}  {r['subject'] or '(no subject)'}")
+        print(f"    from: {r['from']}")
+        print(f"    id: {r['id']}")
+    return 0
+
+
+def _find_in_all(account: str, fn) -> Any:
+    aliases = resolve_accounts(account)
+    last_error: CliError | None = None
+    for alias in aliases:
+        try:
+            return fn(alias)
+        except CliError as exc:
+            if "ไม่พบข้อความ" in str(exc):
+                last_error = exc
+                continue
+            raise
+    raise last_error or CliError("ไม่พบ")
+
+
+def cmd_gmail_get(args: argparse.Namespace) -> int:
+    def fetch(alias: str) -> dict[str, Any]:
+        if account_transport(alias) == "imap":
+            return imap_get(alias, args.id)
+        return gmail_get(alias, args.id)
+
+    data = _find_in_all(args.account, fetch)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    print(f"[{data['account']}] {data['date']}")
+    print(f"From: {data['from']}\nTo: {data['to']}\nSubject: {data['subject']}\n")
+    print(data["body"])
+    return 0
+
+
+def cmd_gmail_thread(args: argparse.Namespace) -> int:
+    def fetch(alias: str) -> dict[str, Any]:
+        if account_transport(alias) == "imap":
+            return imap_thread(alias, args.id)
+        return gmail_thread(alias, args.id)
+
+    data = _find_in_all(args.account, fetch)
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    for m in data["messages"]:
+        print(f"--- [{data['account']}] {m['date']}  {m['from']}")
+        print(f"Subject: {m['subject']}\n")
+        print(m["body"])
+        print()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# photos placeholder
+
+
+def _photo_accounts(account: str) -> list[str] | None:
+    """None means every account present in the local index."""
+    if account == "all":
+        return None
+    return [_check_alias(account)]
+
+
+def cmd_photos_index(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("index ต้องระบุ alias เดียว (แท็กว่า export นี้เป็นของบัญชีไหน)")
+    conn = photos.connect(args.db)
+    try:
+        total = {"media": 0, "added": 0, "updated": 0, "with_exif": 0}
+        for source in args.source:
+            stats = photos.index_source(conn, alias, source)
+            for key in total:
+                total[key] += stats.get(key, 0)
+            print(f"  {source}: {stats['media']} ไฟล์ (ใหม่ {stats['added']}, อัปเดต {stats['updated']}, มี EXIF รุ่นกล้อง {stats['with_exif']})")
+    finally:
+        conn.close()
+    print(f"รวม: {total['media']} ไฟล์ (ใหม่ {total['added']}, อัปเดต {total['updated']}) — DB: {args.db or photos.default_db()}")
+    return 0
+
+
+def cmd_photos_search(args: argparse.Namespace) -> int:
+    accounts = _photo_accounts(args.account)
+    conn = photos.connect(args.db)
+    try:
+        rows = photos.search(
+            conn,
+            accounts,
+            query=args.query,
+            camera=args.camera,
+            date_from=args.date_from,
+            date_to=args.date_to,
+            limit=args.limit,
+            ascending=args.ascending,
+        )
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("ไม่พบรูปตามเงื่อนไข")
+        return 0
+    for r in rows:
+        camera = r["model"] or r["make"] or "-"
+        if r["make"] and r["model"] and not r["model"].lower().startswith(r["make"].lower()):
+            camera = f"{r['make']} {r['model']}"
+        when = r["taken_at"][:10] or "ไม่ทราบวันที่"
+        print(f"[{r['account']}] {when}  {r['filename']}  ({camera})")
+        if r["description"]:
+            print(f"    note: {r['description'][:120]}")
+        print(f"    path: {r['source']}!{r['member']}" if r["source"].endswith(".zip") else f"    path: {r['source']}/{r['member']}")
+    return 0
+
+
+def cmd_photos_stats(args: argparse.Namespace) -> int:
+    accounts = _photo_accounts(args.account)
+    conn = photos.connect(args.db)
+    try:
+        data = photos.stats(conn, accounts)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2, ensure_ascii=False))
+        return 0
+    if not data["accounts"]:
+        print("ยังไม่มีรูปใน index — ใช้ photos index ก่อน")
+        return 0
+    for row in data["accounts"]:
+        print(f"{row['account']:<16} {row['n']:>7} รูป  {row['first'] or '-'} .. {row['last'] or '-'}")
+    if data["top_cameras"]:
+        print("กล้องที่พบบ่อย:")
+        for row in data["top_cameras"][:8]:
+            print(f"  [{row['account']}] {row['model']} — {row['n']}")
+    return 0
+
+
+def cmd_photos_forget(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("forget ต้องระบุ alias เดียว")
+    conn = photos.connect(args.db)
+    try:
+        removed = photos.forget(conn, alias)
+    finally:
+        conn.close()
+    print(f"ลบ index ของ '{alias}' แล้ว {removed} แถว (ไฟล์รูปไม่ถูกแตะ)")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="google-multi", description="Read-only multi-account Gmail CLI")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    auth = sub.add_parser("auth", help="จัดการ OAuth ต่อบัญชี")
+    asub = auth.add_subparsers(dest="auth_cmd", required=True)
+
+    login = asub.add_parser("login", help="เริ่ม OAuth (read-only)")
+    login.add_argument("--account", required=True)
+    login.add_argument("--client-secret", help="path ของ Desktop OAuth client JSON")
+    login.add_argument("--port", type=int, default=8765)
+    login.add_argument("--timeout", type=int, default=300)
+    login.add_argument("--no-wait", action="store_true", help="พิมพ์ URL แล้วรอ complete แยก")
+    login.add_argument("--open", action="store_true", help="เปิดเบราว์เซอร์อัตโนมัติ")
+    login.add_argument("--expect-email", help="เตือนถ้าบัญชีที่ login ไม่ตรง")
+    login.set_defaults(func=cmd_auth_login)
+
+    app_pw = asub.add_parser("app-password", help="เชื่อมบัญชีด้วย Gmail App password (IMAP อ่านอย่างเดียว)")
+    app_pw.add_argument("--account", required=True)
+    app_pw.add_argument("--email", required=True, help="อีเมลของบัญชีนี้")
+    app_pw.add_argument("--password-file", required=True, help="path ของไฟล์ที่มี app password (mode 600)")
+    app_pw.set_defaults(func=cmd_auth_app_password)
+
+    complete = asub.add_parser("complete", help="จบ OAuth ด้วย URL ที่ redirect กลับ")
+    complete.add_argument("--account", required=True)
+    complete.add_argument("--url", required=True)
+    complete.add_argument("--client-secret")
+    complete.set_defaults(func=cmd_auth_complete)
+
+    status = asub.add_parser("status", help="ดูสถานะ token")
+    status.add_argument("--account", default="all")
+    status.add_argument("--json", action="store_true")
+    status.set_defaults(func=cmd_auth_status)
+
+    logout = asub.add_parser("logout", help="ลบ token ของ alias")
+    logout.add_argument("--account", required=True)
+    logout.set_defaults(func=cmd_auth_logout)
+
+    gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
+    gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)
+
+    search = gsub.add_parser("search", help="ค้นด้วย Gmail syntax")
+    search.add_argument("--account", required=True)
+    search.add_argument("--query", required=True)
+    search.add_argument("--max", type=int, default=20)
+    search.add_argument("--json", action="store_true")
+    search.set_defaults(func=cmd_gmail_search)
+
+    get = gsub.add_parser("get", help="อ่านข้อความเดียว")
+    get.add_argument("--account", required=True)
+    get.add_argument("--id", required=True)
+    get.add_argument("--json", action="store_true")
+    get.set_defaults(func=cmd_gmail_get)
+
+    thread = gsub.add_parser("thread", help="อ่านทั้ง thread ตามเวลา")
+    thread.add_argument("--account", required=True)
+    thread.add_argument("--id", required=True)
+    thread.add_argument("--json", action="store_true")
+    thread.set_defaults(func=cmd_gmail_thread)
+
+    photos_p = sub.add_parser("photos", help="Google Photos จาก Takeout export (offline index)")
+    psub = photos_p.add_subparsers(dest="photos_cmd", required=True)
+
+    pindex = psub.add_parser("index", help="นำเข้าโฟลเดอร์/zip ของ Takeout ลง SQLite")
+    pindex.add_argument("--account", required=True, help="alias ของบัญชีเจ้าของ export")
+    pindex.add_argument("--source", required=True, action="append", help="โฟลเดอร์ที่แตกแล้ว หรือ .zip (ใช้ซ้ำได้)")
+    pindex.add_argument("--db", help="path ของ SQLite (ค่าเริ่มต้นใน ~/.local/share)")
+    pindex.set_defaults(func=cmd_photos_index)
+
+    psearch = psub.add_parser("search", help="ค้นรูปจาก index")
+    psearch.add_argument("--account", required=True)
+    psearch.add_argument("--query", help="คำค้นในชื่อไฟล์/คำอธิบาย/รุ่นกล้อง")
+    psearch.add_argument("--camera", help="กรองรุ่น/ยี่ห้อกล้อง เช่น 'EOS RP'")
+    psearch.add_argument("--from", dest="date_from", help="YYYY-MM-DD")
+    psearch.add_argument("--to", dest="date_to", help="YYYY-MM-DD")
+    psearch.add_argument("--limit", type=int, default=50)
+    psearch.add_argument("--ascending", action="store_true", help="เรียงเก่าไปใหม่ (หา 'ครั้งแรก')")
+    psearch.add_argument("--json", action="store_true")
+    psearch.add_argument("--db")
+    psearch.set_defaults(func=cmd_photos_search)
+
+    pstats = psub.add_parser("status", help="สรุปจำนวนรูป/กล้องใน index")
+    pstats.add_argument("--account", default="all")
+    pstats.add_argument("--json", action="store_true")
+    pstats.add_argument("--db")
+    pstats.set_defaults(func=cmd_photos_stats)
+
+    pforget = psub.add_parser("forget", help="ลบ index ของบัญชี (ไม่แตะไฟล์รูป)")
+    pforget.add_argument("--account", required=True)
+    pforget.add_argument("--db")
+    pforget.set_defaults(func=cmd_photos_forget)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("ยกเลิก", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

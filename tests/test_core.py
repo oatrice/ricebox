@@ -1,0 +1,273 @@
+import base64
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from google_multi import cli, exif
+
+
+def b64(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+
+
+class HelperTests(unittest.TestCase):
+    def test_alias_rules(self):
+        self.assertEqual(cli._check_alias("oatrice-dev"), "oatrice-dev")
+        self.assertEqual(cli._check_alias("anirut-311"), "anirut-311")
+        with self.assertRaises(cli.CliError):
+            cli._check_alias("../evil")
+        with self.assertRaises(cli.CliError):
+            cli._check_alias("Oatrice")
+
+    def test_pkce_is_s256(self):
+        verifier, challenge = cli._pkce()
+        import hashlib
+
+        expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        self.assertEqual(challenge, expected)
+        self.assertGreaterEqual(len(verifier), 43)
+
+    def test_auth_url_has_only_readonly_scope(self):
+        client = {"client_id": "cid", "client_secret": "secret"}
+        url = cli.build_auth_url(client, "http://127.0.0.1:8765/", "st", "ch")
+        self.assertIn("gmail.readonly", url)
+        self.assertIn("access_type=offline", url)
+        self.assertNotIn("gmail.modify", url)
+        self.assertNotIn("mail.google.com", url)
+
+    def test_body_prefers_plain_over_html(self):
+        payload = {
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "text/html", "body": {"data": b64("<p>HTML <b>version</b></p>")}},
+                {"mimeType": "text/plain", "body": {"data": b64("plain version")}},
+            ],
+        }
+        self.assertEqual(cli._body_text(payload), "plain version")
+
+    def test_body_falls_back_to_html(self):
+        payload = {"mimeType": "text/html", "body": {"data": b64("<p>Hello<br>world &amp; all</p>")}}
+        self.assertEqual(cli._body_text(payload), "Hello\nworld & all")
+
+    def test_headers_and_summary(self):
+        payload = {
+            "headers": [
+                {"name": "From", "value": "shop@example.com"},
+                {"name": "Subject", "value": "Canon EOS RP"},
+                {"name": "X-Ignored", "value": "no"},
+            ]
+        }
+        h = cli._headers(payload)
+        self.assertEqual(h["From"], "shop@example.com")
+        self.assertNotIn("X-Ignored", h)
+        row = cli._summary("oatrice-dev", {"id": "1", "threadId": "t", "internalDate": "1700000000000", "payload": payload})
+        self.assertEqual(row["account"], "oatrice-dev")
+        self.assertEqual(row["subject"], "Canon EOS RP")
+        self.assertTrue(row["date"].startswith("2023-11-14"))
+
+    def test_token_file_is_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.multiple(cli, CONFIG_DIR=root, TOKENS_DIR=root / "tokens", PENDING_DIR=root / "pending"):
+                path = cli.save_token("demo", {"refresh_token": "r", "access_token": "a", "expiry": 1})
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE(path.parent.stat().st_mode), 0o700)
+                self.assertEqual(cli.load_token("demo")["refresh_token"], "r")
+
+    def test_resolve_all(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.multiple(cli, CONFIG_DIR=root, TOKENS_DIR=root / "tokens", PENDING_DIR=root / "pending"):
+                cli.save_token("b", {"refresh_token": "r"})
+                cli.save_token("a", {"refresh_token": "r"})
+                self.assertEqual(cli.resolve_accounts("all"), ["a", "b"])
+
+
+class ImapTests(unittest.TestCase):
+    def test_mailboxes_from_list(self):
+        conn = mock.Mock()
+        conn.list.return_value = (
+            "OK",
+            [
+                b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"',
+                b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+                b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+            ],
+        )
+        boxes = cli._imap_mailboxes(conn)
+        self.assertEqual(boxes["all"], "[Gmail]/All Mail")
+        self.assertEqual(boxes["spam"], "[Gmail]/Spam")
+        self.assertEqual(boxes["trash"], "[Gmail]/Trash")
+
+    def test_search_uses_gmail_syntax_and_quotes(self):
+        conn = mock.Mock()
+        conn.uid.return_value = ("OK", [b"11 22 33"])
+        got = cli._imap_search(conn, 'Canon OR "EOS RP"')
+        self.assertEqual(got, [b"11", b"22", b"33"])
+        args = conn.uid.call_args[0]
+        self.assertEqual(args[1], "X-GM-RAW")
+        self.assertEqual(args[2], '"Canon OR \\"EOS RP\\""')
+
+    def test_search_rejects_anywhere(self):
+        with self.assertRaises(cli.CliError):
+            cli._imap_search(mock.Mock(), "in:anywhere canon")
+
+    def test_internal_date_to_utc(self):
+        self.assertEqual(cli._internaldate_iso("05-Dec-2026 10:00:00 +0700"), "2026-12-05T03:00:00Z")
+        self.assertEqual(cli._internaldate_iso("garbage"), "")
+
+    def test_snippet_strips_html(self):
+        self.assertEqual(cli._snippet_from(b"<p>Hello&nbsp; world</p>"), "Hello world")
+
+    def test_headers_decode_mime_words(self):
+        import email
+
+        raw = (
+            "From: =?UTF-8?B?4LmC4Lij4LiH4Lia4Li04LmJ4LiH?= <shop@example.com>\r\n"
+            "Subject: =?UTF-8?B?4LmE4Lih4LmI4Lih4Li1?= Canon EOS RP\r\n\r\n"
+        ).encode()
+        msg = email.message_from_bytes(raw)
+        headers = cli._msg_headers(msg)
+        self.assertIn("shop@example.com", headers["From"])
+        self.assertIn("Canon EOS RP", headers["Subject"])
+
+    def test_body_prefers_plain(self):
+        import email
+
+        raw = (
+            "MIME-Version: 1.0\r\n"
+            'Content-Type: multipart/alternative; boundary="b1"\r\n\r\n'
+            "--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>html only</p>\r\n"
+            "--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nplain body\r\n"
+            "--b1--\r\n"
+        ).encode()
+        self.assertEqual(cli._msg_text(email.message_from_bytes(raw)), "plain body")
+
+    def test_password_space_stripped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pw"
+            path.write_text("abcd efgh ijkl mnop\n")
+            self.assertEqual(cli._imap_password({"passwordFile": str(path)}), "abcdefghijklmnop")
+
+    def test_registry_transport_and_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.multiple(
+                cli,
+                CONFIG_DIR=root,
+                TOKENS_DIR=root / "tokens",
+                PENDING_DIR=root / "pending",
+                ACCOUNTS_FILE=root / "accounts.json",
+            ):
+                cli.save_registry({"oatrice-dev": {"transport": "imap", "email": "a@b.c", "passwordFile": "/tmp/x"}})
+                self.assertEqual(cli.account_transport("oatrice-dev"), "imap")
+                self.assertEqual(cli.account_transport("missing"), "oauth")
+                self.assertEqual(cli.configured_aliases(), ["oatrice-dev"])
+
+
+def make_jpeg(make: str, model: str, dto: str = "2019:05:04 12:00:00") -> bytes:
+    """Build a minimal JPEG with one EXIF APP1 segment (little-endian TIFF)."""
+    import struct
+
+    order = "little"
+    ifd0_off = 8
+    ifd0_count = 3
+    data_off = ifd0_off + 2 + ifd0_count * 12 + 4
+    make_b = make.encode() + b"\x00"
+    model_b = model.encode() + b"\x00"
+    dto_b = dto.encode() + b"\x00"
+    make_off = data_off
+    model_off = make_off + len(make_b)
+    dto_off = model_off + len(model_b)
+    exif_off = dto_off + len(dto_b)
+
+    ifd0 = struct.pack("<H", ifd0_count)
+    ifd0 += struct.pack("<HHII", 0x010F, 2, len(make_b), make_off)
+    ifd0 += struct.pack("<HHII", 0x0110, 2, len(model_b), model_off)
+    ifd0 += struct.pack("<HHII", 0x8769, 4, 1, exif_off)
+    ifd0 += struct.pack("<I", 0)
+
+    exif = struct.pack("<H", 3)
+    exif += struct.pack("<HHII", 0x9003, 2, len(dto_b), dto_off)
+    exif += struct.pack("<HHII", 0xA002, 4, 1, 6000)
+    exif += struct.pack("<HHII", 0xA003, 4, 1, 4000)
+    exif += struct.pack("<I", 0)
+
+    tiff = b"II" + struct.pack("<HI", 42, ifd0_off) + ifd0 + make_b + model_b + dto_b + exif
+    app1 = b"\xff\xe1" + struct.pack(">H", 2 + 6 + len(tiff)) + b"Exif\x00\x00" + tiff
+    return b"\xff\xd8" + app1 + b"\xff\xd9"
+
+
+class ExifTests(unittest.TestCase):
+    def test_reads_make_model_datetime_and_size(self):
+        info = exif.read_exif(make_jpeg("Canon", "Canon EOS RP"))
+        self.assertEqual(info["make"], "Canon")
+        self.assertEqual(info["model"], "Canon EOS RP")
+        self.assertEqual(info["taken_at"], "2019-05-04T12:00:00")
+        self.assertEqual((info["width"], info["height"]), (6000, 4000))
+
+    def test_bad_input_returns_empty(self):
+        self.assertEqual(exif.read_exif(b"not a jpeg"), {})
+        self.assertEqual(exif.read_exif(b"\xff\xd8\xff\xe1\x00\x02"), {})
+
+
+class PhotoIndexTests(unittest.TestCase):
+    def _conn(self, root: Path):
+        return cli.photos.connect(root / "index.sqlite")
+
+    def test_index_dir_and_search(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            album = root / "Google Photos" / "2019"
+            album.mkdir(parents=True)
+            (album / "IMG_0001.JPG").write_bytes(make_jpeg("Canon", "Canon EOS RP"))
+            (album / "IMG_0001.JPG.json").write_text(
+                _json.dumps({"title": "first shot", "photoTakenTime": {"timestamp": "1557000000"}})
+            )
+            conn = self._conn(root)
+            try:
+                stats = cli.photos.index_source(conn, "oatrice-dev", root / "Google Photos")
+                self.assertEqual(stats["media"], 1)
+                self.assertEqual(stats["with_exif"], 1)
+                rows = cli.photos.search(conn, ["oatrice-dev"], camera="EOS RP")
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["model"], "Canon EOS RP")
+                self.assertEqual(rows[0]["taken_at"][:10], "2019-05-04")
+                summary = cli.photos.stats(conn, ["oatrice-dev"])
+                self.assertEqual(summary["accounts"][0]["n"], 1)
+                self.assertEqual(summary["top_cameras"][0]["model"], "Canon EOS RP")
+            finally:
+                conn.close()
+
+    def test_index_zip_and_date_filter(self):
+        import json as _json
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / "takeout.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("Takeout/Google Photos/2020/IMG_2.JPG", make_jpeg("Canon", "Canon EOS RP"))
+                zf.writestr(
+                    "Takeout/Google Photos/2020/IMG_2.JPG.json",
+                    _json.dumps({"photoTakenTime": {"timestamp": "1600000000"}}),
+                )
+            conn = self._conn(root)
+            try:
+                stats = cli.photos.index_source(conn, "anirut-311", archive)
+                self.assertEqual(stats["media"], 1)
+                self.assertEqual(cli.photos.search(conn, ["anirut-311"], date_from="2020-10-01"), [])
+                hit = cli.photos.search(conn, ["anirut-311"], date_from="2020-09-01", date_to="2020-09-30")
+                self.assertEqual(len(hit), 1)
+                self.assertTrue(hit[0]["member"].endswith("IMG_2.JPG"))
+            finally:
+                conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

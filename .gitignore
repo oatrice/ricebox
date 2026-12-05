@@ -1,0 +1,24 @@
+# never commit credentials or personal data
+client_secret*.json
+*tokens/
+*.password
+accounts.json
+service-account*.json
+.env
+
+# local databases and exports
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.zip
+takeout/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/

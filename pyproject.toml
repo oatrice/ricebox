@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "google-multi"
+version = "0.2.0"
+description = "Personal multi-account read-first Gmail and Google Photos CLI for a headless host"
+requires-python = ">=3.10"
+license = { text = "Private" }
+dependencies = []
+
+[project.scripts]
+google-multi = "google_multi.cli:main"
+
+[tool.setuptools]
+packages = ["google_multi"]

@@ -1,0 +1,275 @@
+"""Google Takeout photo index: SQLite, read-only search over a local export.
+
+Takeout is the only practical way to search a full Google Photos library
+offline: the Photos Library API no longer exposes full-library reads. This
+module never uploads anything; it records file paths plus metadata so the
+agent can answer "when did I first shoot with this camera" without the cloud.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from .exif import read_exif
+
+MEDIA_EXTS = {
+    ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".3gp", ".webm",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS media (
+  account TEXT NOT NULL,
+  source TEXT NOT NULL,
+  member TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  taken_at TEXT,
+  created_at TEXT,
+  make TEXT,
+  model TEXT,
+  title TEXT,
+  description TEXT,
+  width INTEGER,
+  height INTEGER,
+  bytes INTEGER,
+  PRIMARY KEY (account, source, member)
+);
+CREATE INDEX IF NOT EXISTS idx_media_taken ON media(taken_at);
+CREATE INDEX IF NOT EXISTS idx_media_model ON media(model);
+"""
+
+
+def default_db() -> Path:
+    root = Path(os.environ.get("GOOGLE_MULTI_DATA", Path.home() / ".local" / "share" / "google-multi-agent"))
+    return root / "photos.sqlite"
+
+
+def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+    path = Path(db_path).expanduser() if db_path else default_db()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    return conn
+
+
+def _iso(epoch: str | int | None) -> str:
+    if not epoch:
+        return ""
+    try:
+        return datetime.fromtimestamp(int(str(epoch)), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OSError, OverflowError):
+        return ""
+
+
+def _sidecar(data: bytes) -> dict[str, Any]:
+    try:
+        obj = json.loads(data.decode("utf-8", "replace"))
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    taken = obj.get("photoTakenTime") or {}
+    created = obj.get("creationTime") or {}
+    title = obj.get("title") or ""
+    description = obj.get("description") or ""
+    return {
+        "taken_at": _iso(taken.get("timestamp") if isinstance(taken, dict) else None),
+        "created_at": _iso(created.get("timestamp") if isinstance(created, dict) else None),
+        "title": str(title)[:500],
+        "description": str(description)[:2000],
+    }
+
+
+def _head(stream: Any, limit: int = 262144) -> bytes:
+    try:
+        return stream.read(limit)
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+def _upsert(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
+    """Insert or update one media row. Returns True when a new row was added."""
+    cur = conn.execute(
+        "SELECT 1 FROM media WHERE account=? AND source=? AND member=?",
+        (row["account"], row["source"], row["member"]),
+    )
+    exists = cur.fetchone() is not None
+    conn.execute(
+        """
+        INSERT INTO media (account, source, member, filename, taken_at, created_at, make, model,
+                           title, description, width, height, bytes)
+        VALUES (:account, :source, :member, :filename, :taken_at, :created_at, :make, :model,
+                :title, :description, :width, :height, :bytes)
+        ON CONFLICT(account, source, member) DO UPDATE SET
+          filename=excluded.filename, taken_at=excluded.taken_at, created_at=excluded.created_at,
+          make=excluded.make, model=excluded.model, title=excluded.title,
+          description=excluded.description, width=excluded.width, height=excluded.height,
+          bytes=excluded.bytes
+        """,
+        row,
+    )
+    return not exists
+
+
+def _row(
+    account: str,
+    source: str,
+    member: str,
+    filename: str,
+    size: int | None,
+    meta: dict[str, Any],
+    exif: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "account": account,
+        "source": source,
+        "member": member,
+        "filename": filename,
+        "taken_at": meta.get("taken_at") or exif.get("taken_at") or meta.get("created_at") or "",
+        "created_at": meta.get("created_at") or "",
+        "make": exif.get("make") or "",
+        "model": exif.get("model") or "",
+        "title": meta.get("title") or "",
+        "description": meta.get("description") or "",
+        "width": exif.get("width"),
+        "height": exif.get("height"),
+        "bytes": size,
+    }
+
+
+def index_source(
+    conn: sqlite3.Connection,
+    account: str,
+    source: str | Path,
+    progress: Any = None,
+) -> dict[str, int]:
+    src = Path(source).expanduser()
+    if not src.exists():
+        raise FileNotFoundError(f"ไม่พบ export: {src}")
+    stats = {"media": 0, "added": 0, "updated": 0, "with_exif": 0}
+    source_label = str(src.resolve())
+
+    if src.is_dir():
+        for path in sorted(src.rglob("*")):
+            if not path.is_file() or path.suffix.lower() not in MEDIA_EXTS:
+                continue
+            member = path.relative_to(src).as_posix()
+            sidecar = Path(str(path) + ".json")
+            meta = _sidecar(sidecar.read_bytes()) if sidecar.exists() else {}
+            try:
+                size: int | None = path.stat().st_size
+            except OSError:
+                size = None
+            exif = read_exif(_head(path.open("rb")))
+            row = _row(account, source_label, member, path.name, size, meta, exif)
+            stats["media"] += 1
+            stats["with_exif"] += 1 if exif.get("model") else 0
+            stats["added" if _upsert(conn, row) else "updated"] += 1
+            if progress and stats["media"] % 500 == 0:
+                progress(stats)
+    elif zipfile.is_zipfile(src):
+        with zipfile.ZipFile(src) as zf:
+            names = set(zf.namelist())
+            for member in sorted(names):
+                name = Path(member).name
+                if not name or Path(member).suffix.lower() not in MEDIA_EXTS:
+                    continue
+                meta: dict[str, Any] = {}
+                for candidate in (member + ".json", member + ".supplemental-metadata.json"):
+                    if candidate in names:
+                        meta = _sidecar(zf.read(candidate))
+                        break
+                info = zf.getinfo(member)
+                exif = read_exif(_head(zf.open(member)))
+                row = _row(account, source_label, member, name, info.file_size, meta, exif)
+                stats["media"] += 1
+                stats["with_exif"] += 1 if exif.get("model") else 0
+                stats["added" if _upsert(conn, row) else "updated"] += 1
+                if progress and stats["media"] % 500 == 0:
+                    progress(stats)
+    else:
+        raise ValueError("source ต้องเป็นโฟลเดอร์ที่แตก Takeout แล้ว หรือไฟล์ .zip")
+    conn.commit()
+    return stats
+
+
+def search(
+    conn: sqlite3.Connection,
+    accounts: Iterable[str] | None,
+    query: str | None = None,
+    camera: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 50,
+    ascending: bool = False,
+) -> list[dict[str, Any]]:
+    where: list[str] = []
+    params: list[Any] = []
+    if accounts is not None:
+        aliases = list(accounts)
+        if not aliases:
+            return []
+        where.append(f"account IN ({','.join('?' * len(aliases))})")
+        params.extend(aliases)
+    if query:
+        like = f"%{query}%"
+        where.append("(title LIKE ? OR description LIKE ? OR filename LIKE ? OR model LIKE ? OR make LIKE ?)")
+        params.extend([like] * 5)
+    if camera:
+        like = f"%{camera}%"
+        where.append("(model LIKE ? OR make LIKE ?)")
+        params.extend([like, like])
+    if date_from:
+        where.append("taken_at >= ?")
+        params.append(date_from)
+    if date_to:
+        where.append("taken_at <= ?")
+        params.append(date_to + "T23:59:59Z")
+    order = "ASC" if ascending else "DESC"
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    sql = (
+        "SELECT account, taken_at, filename, make, model, title, description, width, height, "
+        "source, member FROM media" + clause
+        + f" ORDER BY (taken_at IS NULL), taken_at {order} LIMIT ?"
+    )
+    params.append(max(1, limit))
+    return [dict(r) for r in conn.execute(sql, params)]
+
+
+def stats(conn: sqlite3.Connection, accounts: Iterable[str] | None) -> dict[str, Any]:
+    clause = ""
+    params: list[Any] = []
+    if accounts is not None:
+        aliases = list(accounts)
+        if not aliases:
+            return {"accounts": [], "top_cameras": []}
+        clause = f" WHERE account IN ({','.join('?' * len(aliases))})"
+        params = aliases
+    rows = conn.execute(
+        "SELECT account, COUNT(*) n, MIN(taken_at) first, MAX(taken_at) last FROM media"
+        + clause + " GROUP BY account ORDER BY account",
+        params,
+    ).fetchall()
+    top = conn.execute(
+        "SELECT account, model, COUNT(*) n FROM media"
+        + (clause + " AND" if clause else " WHERE") + " model != '' GROUP BY account, model "
+        "ORDER BY n DESC LIMIT 15",
+        params,
+    ).fetchall()
+    return {"accounts": [dict(r) for r in rows], "top_cameras": [dict(r) for r in top]}
+
+
+def forget(conn: sqlite3.Connection, account: str) -> int:
+    cur = conn.execute("DELETE FROM media WHERE account=?", (account,))
+    conn.commit()
+    return cur.rowcount
