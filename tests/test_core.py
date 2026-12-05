@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from google_multi import cli, exif, mailindex
+from google_multi import cli, exif, mailindex, mcp_server
 
 
 def b64(text: str) -> str:
@@ -383,6 +383,51 @@ class MailIndexTests(unittest.TestCase):
         self.assertEqual(len(atts), 1)
         self.assertEqual(atts[0]["filename"], "receipt.pdf")
         self.assertEqual(atts[0]["mime"], "application/pdf")
+
+
+class McpToolTests(unittest.TestCase):
+    def test_local_search_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"GOOGLE_MULTI_DATA": tmp}):
+                conn = mailindex.connect()
+                try:
+                    mailindex.upsert_message(
+                        conn,
+                        "demo",
+                        {
+                            "id": "1",
+                            "threadId": "t1",
+                            "date": "2024-01-01T00:00:00Z",
+                            "from": "shop@example.com",
+                            "to": "me@example.com",
+                            "subject": "Canon EOS RP receipt",
+                            "snippet": "order",
+                        },
+                        "gmail-oauth",
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                out = mcp_server.search_email(account="all", query="Canon", max_results=5, local=True)
+                self.assertEqual(out["count"], 1)
+                self.assertEqual(out["results"][0]["id"], "1")
+                self.assertEqual(out["results"][0]["account"], "demo")
+
+    def test_accounts_status_shape(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.multiple(
+                cli,
+                CONFIG_DIR=root,
+                TOKENS_DIR=root / "tokens",
+                PENDING_DIR=root / "pending",
+                ACCOUNTS_FILE=root / "accounts.json",
+            ):
+                cli.save_registry({"demo": {"provider": cli.PROVIDER_IMAP, "email": "a@b.c", "passwordFile": str(root / "missing")}})
+                out = mcp_server.accounts_status()
+                self.assertEqual(out["count"], 1)
+                self.assertEqual(out["accounts"][0]["provider"], "gmail-imap")
+                self.assertFalse(out["accounts"][0]["ready"])
 
 
 class ExifTests(unittest.TestCase):

@@ -152,6 +152,35 @@ id.
 index stores headers and snippet. Thai queries fall back to a substring match
 because FTS5 tokenisation does not split Thai text.
 
+## MCP server (optional)
+
+MCP clients can use the same read-only backend without shell glue.
+
+```bash
+uv tool install '.[mcp]'      # or: pipx install '.[mcp]'
+google-multi mcp              # stdio; Ctrl-C to stop
+```
+
+Client config:
+
+```json
+{
+  "mcpServers": {
+    "ricebox": {
+      "command": "/absolute/path/to/google-multi",
+      "args": ["mcp"],
+      "env": {
+        "GOOGLE_MULTI_CONFIG": "/home/you/.config/google-multi-agent",
+        "GOOGLE_MULTI_DATA": "/home/you/.local/share/google-multi-agent"
+      }
+    }
+  }
+}
+```
+
+Tools: `search_email`, `get_email`, `search_photos`, `accounts_status`,
+`index_status`. All are read-only; no tool can send, delete, label, or upload.
+
 ## Search photos (Takeout index)
 
 ```bash

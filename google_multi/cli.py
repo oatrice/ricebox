@@ -1175,6 +1175,14 @@ def cmd_accounts_list(args: argparse.Namespace) -> int:
     return cmd_auth_status(argparse.Namespace(account="all", json=args.json, check=args.check))
 
 
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Run the read-only MCP server over stdio."""
+    from . import mcp_server
+
+    mcp_server.run()
+    return 0
+
+
 def cmd_auth_logout(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
@@ -1497,6 +1505,9 @@ def build_parser() -> argparse.ArgumentParser:
     alist.add_argument("--json", action="store_true")
     alist.add_argument("--check", action="store_true", help="ยิงเช็กกับผู้ให้บริการจริง (read-only)")
     alist.set_defaults(func=cmd_accounts_list)
+
+    mcp = sub.add_parser("mcp", help="เริ่ม MCP server แบบ stdio (อ่านอย่างเดียว)")
+    mcp.set_defaults(func=cmd_mcp)
 
     gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
     gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)
