@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 127 tests
+python3 -m unittest discover -s tests -v     # 131 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
@@ -154,10 +154,16 @@ because FTS5 tokenisation does not split Thai text.
 
 ## Credential permissions and retention
 
+The default data directory is created and kept `700`; a directory you pass with
+`--db`/`GOOGLE_MULTI_DATA` is never re-moded — a loose mode only produces a
+warning, because it may be shared on purpose.
+
 A token, OAuth client, or app-password file that is readable by group/other is
 refused with a `chmod 600` remedy; `auth status` still lists it as `insecure` so
-you can fix it. `index forget --vacuum` / `photos forget --vacuum` compact the
-SQLite file after deleting rows, so the removed text does not linger in free pages.
+you can fix it. A token with no recorded `scope` (from an older version) is not
+trusted as read-only: run `auth login` again. `index forget --vacuum` /
+`photos forget --vacuum` compact the SQLite file after deleting rows, so the
+removed text does not linger in free pages.
 
 ## MCP server (optional)
 

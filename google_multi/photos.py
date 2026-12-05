@@ -55,6 +55,28 @@ class IndexNotFound(FileNotFoundError):
     """The photo index does not exist; a read command must not create it."""
 
 
+MEDIA_COLUMNS = (
+    "account",
+    "source",
+    "member",
+    "filename",
+    "taken_at",
+    "created_at",
+    "make",
+    "model",
+    "title",
+    "description",
+    "width",
+    "height",
+    "bytes",
+)
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[str]:
+    present = {str(row[1]) for row in conn.execute("PRAGMA table_info(media)")}
+    return [name for name in MEDIA_COLUMNS if name not in present]
+
+
 def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
     """Open the photo index.
 
@@ -85,10 +107,16 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
         has_media = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media'"
         ).fetchone()
-        if not has_media:
+        missing = _missing_columns(conn) if has_media else list(MEDIA_COLUMNS)
+        if missing:
             conn.close()
-            raise IndexNotFound(f"schema ของ photo index ไม่ครบ — รัน photos index ก่อน ({path})")
+            raise IndexNotFound(
+                f"schema ของ photo index เก่า/ไม่ครบ (ขาด {', '.join(missing)}) — "
+                f"รัน photos index ก่อน ({path})"
+            )
         conn.execute("PRAGMA busy_timeout=5000")
+        # Defence in depth: even a bug in a read command cannot write.
+        conn.execute("PRAGMA query_only=ON")
         return conn
     try:
         os.chmod(path, 0o600)  # before WAL/schema so every side file inherits it

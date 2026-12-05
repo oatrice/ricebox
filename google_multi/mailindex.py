@@ -165,6 +165,8 @@ def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.C
                 "รัน index sync --account all ก่อน"
             )
         conn.execute("PRAGMA busy_timeout=5000")
+        # Defence in depth: even a bug in a read command cannot write.
+        conn.execute("PRAGMA query_only=ON")
         return conn
     try:
         os.chmod(path, 0o600)  # mail bodies live here: never group/other readable

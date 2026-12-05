@@ -290,6 +290,27 @@ class RegistryLockTests(Base):
         self.assertEqual(sorted(cli.load_registry()), [f"acc{i}" for i in range(5)])
 
 
+class RegistryMutatorLockTests(Base):
+    def test_logout_and_register_do_not_lose_each_other(self):
+        import concurrent.futures
+
+        cli.register_account("a", cli.PROVIDER_OAUTH)
+
+        def logout() -> None:
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                cli.main(["auth", "logout", "--account", "a"])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda fn: fn(), [logout, lambda: cli.register_account("b", cli.PROVIDER_OAUTH)]))
+        self.assertEqual(sorted(cli.load_registry()), ["b"])
+
+    def test_registry_lock_file_is_private(self):
+        cli.register_account("a", cli.PROVIDER_OAUTH)
+        lock = self.cfg / "accounts.lock"
+        self.assertTrue(lock.exists())
+        self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+
 class RetryScopeTests(Base):
     READONLY = ScopeTests.READONLY
     MODIFY = ScopeTests.MODIFY
@@ -365,6 +386,38 @@ class ReadPathTests(Base):
             mailindex.connect(db, create=False)
         self.assertIn("index sync", str(ctx.exception))
         self.assertEqual(self.snapshot(db), before)
+
+    def test_read_connections_refuse_writes(self):
+        db = self.seed()
+        conn = mailindex.connect(db, create=False)
+        try:
+            self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("DELETE FROM messages")
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("CREATE TABLE sneaky (x INTEGER)")
+        finally:
+            conn.close()
+
+        pdb = self.data / "photos.sqlite"
+        photos.connect(pdb).close()
+        pconn = photos.connect(pdb, create=False)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                pconn.execute("DELETE FROM media")
+        finally:
+            pconn.close()
+
+    def test_photos_read_path_checks_columns(self):
+        db = self.data / "photos.sqlite"
+        self.data.mkdir(exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE media (account TEXT)")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(photos.IndexNotFound) as ctx:
+            photos.connect(db, create=False)
+        self.assertIn("filename", str(ctx.exception))
 
     def test_photos_read_path_reports_a_missing_schema(self):
         db = self.data / "photos.sqlite"

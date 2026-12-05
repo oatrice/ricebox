@@ -252,12 +252,25 @@ def _registry_lock():
         os.close(fd)
 
 
+def _mutate_registry(mutator) -> Any:
+    """Read-modify-write the registry under one exclusive lock.
+
+    Every mutator goes through here so a login, logout, or app-password setup
+    cannot race another one and lose an account.
+    """
+    with _registry_lock():
+        registry = load_registry()
+        result, changed = mutator(registry)
+        if changed:
+            save_registry(registry)
+        return result
+
+
 def register_account(alias: str, provider: str, email: str = "", **extra: Any) -> dict[str, Any]:
     """Add or update an account without ever storing token/password material."""
     if provider not in KNOWN_PROVIDERS:
         raise CliError(f"provider ไม่รู้จัก: {provider} (รองรับ: {', '.join(KNOWN_PROVIDERS)})")
-    with _registry_lock():
-        registry = load_registry()
+    def apply(registry: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], bool]:
         entry = registry.setdefault(alias, {})
         entry.update(extra)
         entry["provider"] = provider
@@ -267,8 +280,9 @@ def register_account(alias: str, provider: str, email: str = "", **extra: Any) -
         entry["updatedAt"] = time.time()
         if provider == PROVIDER_IMAP:
             entry["transport"] = "imap"
-        save_registry(registry)
-        return entry
+        return entry, True
+
+    return _mutate_registry(apply)
 
 
 def configured_aliases() -> list[str]:
@@ -1165,9 +1179,11 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
             token.logout()
         except Exception:
             pass
-    registry = load_registry()
-    registry[alias] = entry
-    save_registry(registry)
+    def put(registry: dict[str, dict[str, Any]]) -> tuple[None, bool]:
+        registry[alias] = entry
+        return None, True
+
+    _mutate_registry(put)
     print(f"เชื่อมต่อ IMAP แล้ว: {alias} ({entry['email']}) — All Mail {count} ข้อความ, อ่านอย่างเดียว")
     print(f"ทะเบียน: {ACCOUNTS_FILE} (เก็บแค่ path ของรหัสผ่าน ไม่คัดลอกตัวรหัส)")
     return 0
@@ -1313,17 +1329,16 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("logout ต้องระบุ alias เดียว")
-    registry = load_registry()
     provider = account_provider(alias)
+
+    def drop(registry: dict[str, dict[str, Any]]) -> tuple[bool, bool]:
+        removed = registry.pop(alias, None) is not None
+        return removed, removed
+
+    _mutate_registry(drop)
     if provider == PROVIDER_IMAP:
-        if alias in registry:
-            del registry[alias]
-            save_registry(registry)
         print(f"ถอดบัญชี IMAP '{alias}' ออกจากทะเบียนแล้ว (ไฟล์รหัสผ่านยังอยู่ — ลบเองได้ถ้าต้องการ)")
         return 0
-    if alias in registry:
-        del registry[alias]
-        save_registry(registry)
     path = token_path(alias)
     if not path.exists():
         print(f"ไม่มี token ของ '{alias}'")
