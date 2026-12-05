@@ -18,6 +18,7 @@ from unittest import mock
 from google_multi import cli, doctor, mailindex
 
 TOKEN_SECRET = "1//SUPERSECRET-refresh-token-value"
+READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 CLIENT_SECRET = "CS-SUPERSECRET-value"
 
 
@@ -74,7 +75,9 @@ class DoctorFixture(unittest.TestCase):
     def write_token(self, alias: str = "oatrice", mode: int = 0o600) -> None:
         _write(
             self.tokens / f"{alias}.json",
-            json.dumps({"refresh_token": TOKEN_SECRET, "email": "someone@example.com"}),
+            json.dumps(
+                {"refresh_token": TOKEN_SECRET, "email": "someone@example.com", "scope": READONLY_SCOPE}
+            ),
             mode,
         )
 
@@ -347,7 +350,7 @@ class DoctorHardeningTests(DoctorFixture):
         self.healthy()
         path = self.tokens / "oatrice.json"
         path.write_text(
-            json.dumps({"refresh_token": "R", "expiry": 0}), encoding="utf-8"
+            json.dumps({"refresh_token": "R", "expiry": 0, "scope": READONLY_SCOPE}), encoding="utf-8"
         )
         _mode(path, 0o600)
         before = path.read_bytes()
@@ -419,6 +422,28 @@ class DoctorHardeningTests(DoctorFixture):
         with redirect_stdout(out):
             cli.main(["doctor", "--json"])
         self.assertNotIn(secret, out.getvalue())
+
+    def test_token_with_wider_scope_is_a_fail(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        _write(
+            self.tokens / "oatrice.json",
+            json.dumps(
+                {
+                    "refresh_token": "R",
+                    "scope": f"{READONLY_SCOPE} https://www.googleapis.com/auth/gmail.modify",
+                }
+            ),
+        )
+        check = self.find(self.run_checks(), "credential", "oatrice")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("auth login", check["remedy"])
+
+    def test_token_without_scope_is_a_fail(self):
+        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        _write(self.tokens / "oatrice.json", json.dumps({"refresh_token": "R"}))
+        check = self.find(self.run_checks(), "credential", "oatrice")
+        self.assertEqual(check["status"], "fail")
+        self.assertIn("scope", check["detail"])
 
     def test_invalid_token_filename_is_reported(self):
         self.write_registry({"oatrice": {"provider": "gmail-oauth"}})

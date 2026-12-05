@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,18 +56,40 @@ class IndexNotFound(FileNotFoundError):
 
 
 def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
-    """Open the photo index; `create=False` never creates a file or directory."""
+    """Open the photo index.
+
+    `create=False` is for read commands: no DDL, no chmod, no file creation; a
+    missing schema is reported instead of being built during a read.
+    """
     path = Path(db_path).expanduser() if db_path else default_db()
+    default_dir = default_db().parent
+    created_dir = not path.parent.exists()
     if not path.exists():
         if not create:
             raise IndexNotFound(f"ไม่พบ photo index: {path} — รัน photos index ก่อน")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    if created_dir or path.parent == default_dir:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    elif path.parent.stat().st_mode & 0o077:
+        print(
+            f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path.parent} "
+            f"(mode {oct(stat.S_IMODE(path.parent.stat().st_mode))}) — พิจารณา chmod 700",
+            file=sys.stderr,
+        )
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
+    if not create:
+        has_media = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media'"
+        ).fetchone()
+        if not has_media:
+            conn.close()
+            raise IndexNotFound(f"schema ของ photo index ไม่ครบ — รัน photos index ก่อน ({path})")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
     try:
         os.chmod(path, 0o600)  # before WAL/schema so every side file inherits it
     except OSError:

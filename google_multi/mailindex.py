@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import stat
+import sys
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -92,6 +94,17 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     )
 
 
+REQUIRED_TABLES = ("messages", "messages_fts", "attachments")
+
+
+def _missing_tables(conn: sqlite3.Connection, required: tuple[str, ...]) -> list[str]:
+    names = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")
+    }
+    return [name for name in required if name not in names]
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     """Create missing objects and repair an FTS table that was built empty.
 
@@ -117,20 +130,42 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 def connect(db_path: str | Path | None = None, create: bool = True) -> sqlite3.Connection:
     """Open the index.
 
-    `create=False` is for read commands: it refuses to create the directory or
-    the database file, so `index status` on a fresh host leaves no file behind.
+    `create=False` is for read commands: no DDL, no FTS rebuild, no chmod, and
+    no file creation. A missing or outdated schema is reported so the caller
+    runs `index sync` instead of writing during a read.
     """
     path = Path(db_path).expanduser() if db_path else default_db()
+    default_dir = default_db().parent
+    created_dir = not path.parent.exists()
     if not path.exists():
         if not create:
             raise IndexNotFound(f"ไม่พบ index: {path} — รัน index sync --account all ก่อน")
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+    # Only own directories we create or the default one; never re-mode a
+    # directory the user pointed us at (it may be shared).
+    if created_dir or path.parent == default_dir:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    elif path.parent.stat().st_mode & 0o077:
+        print(
+            f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path.parent} "
+            f"(mode {oct(stat.S_IMODE(path.parent.stat().st_mode))}) — พิจารณา chmod 700",
+            file=sys.stderr,
+        )
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
+    if not create:
+        missing = _missing_tables(conn, REQUIRED_TABLES)
+        if missing:
+            conn.close()
+            raise IndexNotFound(
+                f"schema ของ index เก่า/ไม่ครบ (ขาด {', '.join(missing)}) — "
+                "รัน index sync --account all ก่อน"
+            )
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
     try:
         os.chmod(path, 0o600)  # mail bodies live here: never group/other readable
     except OSError:

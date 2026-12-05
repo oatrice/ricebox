@@ -32,6 +32,15 @@ def _require_message_id(message_id: str) -> str:
     return value
 
 
+def _limit(value: Any, name: str, cap: int = 500) -> int:
+    """MCP arguments arrive as JSON: a bad number must be a readable tool error."""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} ต้องเป็นจำนวนเต็ม 1–{cap}") from None
+    return max(1, min(number, cap))
+
+
 def _safe_filename(name: str) -> str:
     cleaned = "".join(ch for ch in str(name or "") if ch >= " " and ch not in "/\\")
     return cleaned.strip(" .") or "attachment"
@@ -56,7 +65,7 @@ def search_email(
     """
     from . import cli
 
-    limit = max(1, min(int(max_results), 500))
+    limit = _limit(max_results, "max_results")
     if local:
         accounts = None if account == "all" else [cli._check_alias(account)]
         conn = mailindex.connect(create=False)
@@ -126,6 +135,7 @@ def search_photos(
     from . import cli
 
     accounts = None if account == "all" else [cli._check_alias(account)]
+    limit = _limit(limit, "limit")
     conn = photos.connect(create=False)
     try:
         rows = photos.search(
@@ -135,7 +145,7 @@ def search_photos(
             camera=camera,
             date_from=date_from,
             date_to=date_to,
-            limit=max(1, min(int(limit), 500)),
+            limit=limit,
         )
     finally:
         conn.close()

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import email
 import email.header
 import email.utils
@@ -37,6 +38,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import mailindex, photos
+
+try:  # POSIX only; registry locking degrades to no-op elsewhere
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 APP = "google-multi"
 CONFIG_DIR = Path(os.environ.get("GOOGLE_MULTI_CONFIG", Path.home() / ".config" / "google-multi-agent"))
@@ -230,22 +236,39 @@ def save_registry(reg: dict[str, dict[str, Any]]) -> None:
     _atomic_write(ACCOUNTS_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o600)
 
 
+@contextlib.contextmanager
+def _registry_lock():
+    """Serialise registry read-modify-write across processes and threads."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = CONFIG_DIR / "accounts.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def register_account(alias: str, provider: str, email: str = "", **extra: Any) -> dict[str, Any]:
     """Add or update an account without ever storing token/password material."""
     if provider not in KNOWN_PROVIDERS:
         raise CliError(f"provider ไม่รู้จัก: {provider} (รองรับ: {', '.join(KNOWN_PROVIDERS)})")
-    registry = load_registry()
-    entry = registry.setdefault(alias, {})
-    entry.update(extra)
-    entry["provider"] = provider
-    if email:
-        entry["email"] = email
-    entry.setdefault("addedAt", time.time())
-    entry["updatedAt"] = time.time()
-    if provider == PROVIDER_IMAP:
-        entry["transport"] = "imap"
-    save_registry(registry)
-    return entry
+    with _registry_lock():
+        registry = load_registry()
+        entry = registry.setdefault(alias, {})
+        entry.update(extra)
+        entry["provider"] = provider
+        if email:
+            entry["email"] = email
+        entry.setdefault("addedAt", time.time())
+        entry["updatedAt"] = time.time()
+        if provider == PROVIDER_IMAP:
+            entry["transport"] = "imap"
+        save_registry(registry)
+        return entry
 
 
 def configured_aliases() -> list[str]:
@@ -315,12 +338,15 @@ def granted_scopes(tok: dict[str, Any]) -> list[str]:
 def check_readonly_scope(tok: dict[str, Any]) -> list[str]:
     """Require every granted scope to be one this tool requested.
 
-    Google may omit `scope` on refresh; then the stored/requested scope is the
-    only evidence, so it is used as-is.
+    A token with no recorded scope fails closed: a legacy token may hold a
+    broader grant and there is no way to prove otherwise from the file.
     """
     granted = granted_scopes(tok)
     if not granted:
-        return list(SCOPES)
+        raise CliError(
+            "token ไม่มีข้อมูล scope จึงยืนยัน read-only ไม่ได้ — "
+            "login ใหม่: auth login --account <alias>"
+        )
     extra = [scope for scope in granted if scope not in SCOPES]
     if extra:
         raise CliError(
@@ -454,7 +480,9 @@ def gmail_request(alias: str, path: str, params: dict[str, Any] | None = None, r
                 tok = load_token(alias)
                 if tok.get("refresh_token"):
                     tok["expiry"] = 0
-                    save_token(alias, refresh_access_token(client, tok))
+                    refreshed = refresh_access_token(client, tok)
+                    check_readonly_scope(refreshed)
+                    save_token(alias, refreshed)
                     continue
             if exc.code == 429 and attempt < retries:
                 time.sleep(1.5 * (attempt + 1))

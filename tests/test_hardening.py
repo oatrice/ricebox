@@ -107,7 +107,8 @@ class ScopeTests(Base):
         with self.assertRaises(cli.CliError) as ctx:
             cli.check_readonly_scope({"scope": f"{self.READONLY} {self.MODIFY}"})
         self.assertIn("เกิน read-only", str(ctx.exception))
-        self.assertEqual(cli.check_readonly_scope({}), cli.SCOPES)
+        with self.assertRaises(cli.CliError):
+            cli.check_readonly_scope({})  # missing scope fails closed
 
     def test_stored_broader_scope_blocks_refresh(self):
         self.tokens.mkdir(parents=True, exist_ok=True)
@@ -277,6 +278,117 @@ class AccessTokenRefreshTests(Base):
         self.assertEqual(token.read_bytes(), before)
 
 
+class RegistryLockTests(Base):
+    def test_concurrent_register_keeps_every_account(self):
+        import concurrent.futures
+
+        def register(i: int) -> None:
+            cli.register_account(f"acc{i}", cli.PROVIDER_OAUTH)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            list(pool.map(register, range(5)))
+        self.assertEqual(sorted(cli.load_registry()), [f"acc{i}" for i in range(5)])
+
+
+class RetryScopeTests(Base):
+    READONLY = ScopeTests.READONLY
+    MODIFY = ScopeTests.MODIFY
+
+    def test_401_refresh_with_wider_scope_is_rejected_before_saving(self):
+        import urllib.error
+
+        err = urllib.error.HTTPError("https://x/", 401, "unauthorized", {}, io.BytesIO(b"{}"))
+        client = {"client_id": "i", "client_secret": "s", "path": "x"}
+        with mock.patch.object(cli, "access_token_for", return_value="t"), mock.patch.object(
+            cli, "load_client", return_value=client
+        ), mock.patch.object(
+            cli, "load_token", return_value={"refresh_token": "R", "scope": self.READONLY}
+        ), mock.patch.object(
+            cli, "refresh_access_token", return_value={"access_token": "n", "scope": self.MODIFY}
+        ), mock.patch.object(
+            cli, "save_token"
+        ) as save, mock.patch.object(
+            urllib.request, "urlopen", side_effect=err
+        ):
+            with self.assertRaises(cli.CliError):
+                cli.gmail_request("a", "/messages", {"q": "x"})
+        save.assert_not_called()
+
+
+class ReadPathTests(Base):
+    def seed(self) -> Path:
+        db = self.data / "mail.sqlite"
+        conn = mailindex.connect(db)
+        mailindex.upsert_message(
+            conn, "a", {"id": "m1", "date": "2026-01-01", "body": "hello", "size": 5}, "gmail-oauth"
+        )
+        conn.commit()
+        conn.close()
+        return db
+
+    @staticmethod
+    def snapshot(path: Path) -> tuple[bytes, int]:
+        stat = path.stat()
+        return path.read_bytes(), stat.st_mtime_ns
+
+    def test_read_commands_do_not_touch_the_database(self):
+        db = self.seed()
+        before = self.snapshot(db)
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["index", "status", "--db", str(db)]), 0)
+        self.assertEqual(self.snapshot(db), before)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(
+                cli.main(["gmail", "search", "--account", "a", "--local", "--db", str(db), "--query", "hello"]),
+                0,
+            )
+        self.assertEqual(self.snapshot(db), before)
+
+        conn = mailindex.connect(db, create=False)
+        try:
+            self.assertEqual([row["id"] for row in mailindex.search(conn, None, "hello", 5)], ["m1"])
+        finally:
+            conn.close()
+        self.assertEqual(self.snapshot(db), before)
+
+    def test_read_path_reports_a_legacy_schema_instead_of_rebuilding(self):
+        db = self.data / "mail.sqlite"
+        self.data.mkdir(exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE messages (account TEXT, id TEXT)")
+        conn.commit()
+        conn.close()
+        before = self.snapshot(db)
+        with self.assertRaises(mailindex.IndexNotFound) as ctx:
+            mailindex.connect(db, create=False)
+        self.assertIn("index sync", str(ctx.exception))
+        self.assertEqual(self.snapshot(db), before)
+
+    def test_photos_read_path_reports_a_missing_schema(self):
+        db = self.data / "photos.sqlite"
+        self.data.mkdir(exist_ok=True)
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE unrelated (x INTEGER)")
+        conn.commit()
+        conn.close()
+        with self.assertRaises(photos.IndexNotFound) as ctx:
+            photos.connect(db, create=False)
+        self.assertIn("photos index", str(ctx.exception))
+
+    def test_existing_user_directory_mode_is_not_changed(self):
+        shared = self.root / "shared"
+        shared.mkdir(mode=0o750)
+        os.chmod(shared, 0o750)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            conn = mailindex.connect(shared / "mail.sqlite")
+            conn.close()
+        self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o750)
+        self.assertIn("ไม่เปลี่ยนสิทธิ์", err.getvalue())
+
+
 class McpInputTests(Base):
     def test_invalid_message_id_is_rejected(self):
         for bad in ("../../etc", "a/b", "a?x=1", "", "x" * 200):
@@ -301,6 +413,14 @@ class McpInputTests(Base):
             with self.assertRaises(ValueError) as ctx:
                 mcp_server.get_email("a", "abc")
         self.assertIn("message_id ไม่ถูกต้อง", str(ctx.exception))
+
+    def test_non_numeric_max_results_is_a_clean_error(self):
+        with self.assertRaises(ValueError) as ctx:
+            mcp_server.search_email("a", "x", "abc")
+        self.assertIn("max_results", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            mcp_server.search_photos("a", limit="abc")
+        self.assertIn("limit", str(ctx.exception))
 
     def test_accounts_status_hides_the_path(self):
         self.tokens.mkdir(parents=True, exist_ok=True)

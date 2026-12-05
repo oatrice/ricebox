@@ -244,6 +244,16 @@ def _check_credential(alias: str, entry: dict[str, Any], paths: Paths) -> dict[s
                 f"รัน auth login --account {alias} ใหม่",
                 account=alias,
             )
+        try:
+            cli.check_readonly_scope(tok)
+        except cli.CliError as exc:
+            return _result(
+                "credential",
+                FAIL,
+                f"scope ไม่ผ่านการตรวจ: {exc} — {path}",
+                f"รัน auth login --account {alias} ใหม่ แล้วตรวจว่า token มีแค่ gmail.readonly",
+                account=alias,
+            )
         expiry = tok.get("expiry")
         if isinstance(expiry, (int, float)) and expiry and expiry < time.time():
             return _result(
