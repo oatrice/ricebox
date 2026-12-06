@@ -1289,7 +1289,8 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", args.port))
-    port = probe.getsockname()[1]
+        # Read the port while the socket is open: a closed socket raises EBADF.
+        port = probe.getsockname()[1]
     redirect_uri = f"http://127.0.0.1:{port}/"
     url = build_auth_url(client, redirect_uri, state, challenge, scopes)
     result: dict[str, str] = {}
