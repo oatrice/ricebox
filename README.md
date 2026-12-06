@@ -213,6 +213,30 @@ Tools: `search_email`, `get_email`, `search_photos`, `accounts_status`,
 description) in `~/.local/share/google-multi-agent/photos.sqlite`. Photos are
 never copied or uploaded. `--account all` searches every account in the index.
 
+### Incremental re-index
+
+Re-running `photos index` on the same export is cheap and idempotent:
+
+- A file whose size and mtime are unchanged is skipped without reading its
+  content (0 added / 0 updated on a second run).
+- A changed file is hashed with **streaming sha256** (1 MiB chunks, so a large
+  video is never loaded into memory) and its row is updated in place.
+- A file that moved inside the same export keeps its row: the hash matches and
+  the old path is gone, so the path is updated instead of inserting a second
+  row. Duplicate copies that both still exist stay separate (by design).
+- Hashing cost is paid only for new or changed files; the fast path is size +
+  mtime. Editing a `.json` sidecar without touching the media file is not
+  picked up until that media file changes.
+
+`--prune-missing` marks rows whose file disappeared (`missing_at`) instead of
+deleting them; the default `photos search` hides those rows, and
+`--include-missing` shows them again. A file that comes back is un-marked on the
+next index run. Rows are never deleted automatically.
+
+Existing `photos.sqlite` files from before this change are migrated on the next
+`photos index`: the three new columns are added and rows are backfilled with a
+hash as they are visited, with no data loss.
+
 ## Add another source (email provider or data type)
 
 The account registry stores a `provider` per alias, and email commands dispatch

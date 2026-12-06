@@ -39,7 +39,7 @@ Goal: answer cross-account questions without calling Google for every query.
   with SQLite FTS5 and incremental sync.
 - [#3](https://gitlab.com/oatricedev/ricebox/-/work_items/3) Attachment metadata
   index for receipts and invoices.
-- [#4](https://gitlab.com/oatricedev/ricebox/-/work_items/4) Incremental Photos
+- [x] [#4](https://gitlab.com/oatricedev/ricebox/-/work_items/4) Incremental Photos
   index with content hashes and moved-file handling.
 - [x] [#5](https://gitlab.com/oatricedev/ricebox/-/work_items/5) `doctor` command for
   credentials, databases, permissions, and disk.
