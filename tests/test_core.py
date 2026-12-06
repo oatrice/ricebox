@@ -157,6 +157,9 @@ class ImapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "pw"
             path.write_text("abcd efgh ijkl mnop\n")
+            # A real app-password file is 0600; the default umask (022) would make
+            # it 0644 and _require_private would refuse to read it.
+            path.chmod(0o600)
             self.assertEqual(cli._imap_password({"passwordFile": str(path)}), "abcdefghijklmnop")
 
     def test_registry_transport_and_aliases(self):

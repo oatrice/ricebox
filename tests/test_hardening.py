@@ -518,6 +518,9 @@ class ForgetTests(Base):
         pdb = custom / "photos.sqlite"
         photos.connect(pdb).close()
         os.chmod(custom, 0o755)
+        # The warning is printed once per path per process; the connect() above
+        # already used it up, so reset the dedupe cache before the CLI call.
+        photos._WARNED_LOOSE_DIRS.clear()
         err = io.StringIO()
         with redirect_stdout(io.StringIO()), redirect_stderr(err):
             self.assertEqual(cli.main(["photos", "status", "--db", str(pdb)]), 0)
