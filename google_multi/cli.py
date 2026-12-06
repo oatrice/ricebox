@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import email
 import email.header
 import email.utils
@@ -24,6 +25,7 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import stat
 import sys
 import time
@@ -36,6 +38,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import mailindex, photos
+
+try:  # POSIX only; registry locking degrades to no-op elsewhere
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 APP = "google-multi"
 CONFIG_DIR = Path(os.environ.get("GOOGLE_MULTI_CONFIG", Path.home() / ".config" / "google-multi-agent"))
@@ -112,6 +119,18 @@ def _mode_ok(path: Path) -> bool:
         return False
 
 
+def _require_private(path: Path, label: str) -> None:
+    """Fail closed when a secret file is readable by group or other."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return
+    if mode & 0o077:
+        raise CliError(
+            f"{label} สิทธิ์หลวม (mode {oct(mode)}) — ปฏิเสธการอ่านเพื่อความปลอดภัย: chmod 600 {path}"
+        )
+
+
 def _check_alias(alias: str) -> str:
     if alias == "all":
         return alias
@@ -132,13 +151,8 @@ def load_client(path: str | None) -> dict[str, str]:
             "สร้าง Desktop OAuth client ใน Google Cloud แล้ววางไฟล์ JSON ที่ path นี้ "
             "หรือส่ง path ด้วย --client-secret"
         )
+    _require_private(candidate, "OAuth client")
     raw = _read_json(candidate)
-    try:
-        mode = stat.S_IMODE(candidate.stat().st_mode)
-        if mode & 0o077:
-            print(f"คำเตือน: {candidate} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
-    except OSError:
-        pass
     block = raw.get("installed") or raw.get("web") or raw
     client_id = block.get("client_id")
     client_secret = block.get("client_secret")
@@ -157,6 +171,7 @@ def load_token(alias: str) -> dict[str, Any]:
     path = token_path(alias)
     if not path.exists():
         raise CliError(f"ยังไม่ได้ login บัญชี '{alias}' — รัน: google-multi auth login --account {alias}")
+    _require_private(path, f"token ของ '{alias}'")
     tok = _read_json(path)
     if not tok.get("refresh_token") and not tok.get("access_token"):
         raise CliError(f"token ของ '{alias}' ไม่สมบูรณ์ — login ใหม่")
@@ -175,45 +190,104 @@ def save_token(alias: str, tok: dict[str, Any]) -> Path:
 
 
 def load_registry() -> dict[str, dict[str, Any]]:
-    """Read the account registry, accepting both the v1 flat file and v2."""
+    """Read the account registry, accepting both the v1 flat file and v2.
+
+    A corrupt registry raises instead of returning `{}`: the old fallback let
+    the next `register_account` rewrite the file with a single account, losing
+    every other login.
+    """
     if not ACCOUNTS_FILE.exists():
         return {}
-    try:
-        raw = _read_json(ACCOUNTS_FILE)
-    except CliError:
-        return {}
+    raw = _read_json(ACCOUNTS_FILE)
+    if not isinstance(raw, dict):
+        raise CliError(f"ทะเบียนบัญชีไม่ใช่ JSON object: {ACCOUNTS_FILE}")
     if isinstance(raw.get("accounts"), dict):
         return {k: v for k, v in raw["accounts"].items() if isinstance(v, dict)}
     # v1 wrote alias -> entry directly.
-    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+    return {k: v for k, v in raw.items() if isinstance(v, dict) and k != "version"}
 
 
 def save_registry(reg: dict[str, dict[str, Any]]) -> None:
+    """Write the registry atomically, keeping a .bak and top-level metadata.
+
+    Refuses to overwrite a file it cannot parse, so a hand edit never destroys
+    the accounts silently.
+    """
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(CONFIG_DIR, 0o700)
     except OSError:
         pass
-    payload = {"version": REGISTRY_VERSION, "accounts": {k: reg[k] for k in sorted(reg)}}
+    metadata: dict[str, Any] = {}
+    if ACCOUNTS_FILE.exists():
+        try:
+            existing_text = ACCOUNTS_FILE.read_text(encoding="utf-8")
+            existing = json.loads(existing_text)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CliError(
+                f"ทะเบียนเดิมอ่านไม่ได้ ({type(exc).__name__}) — ยังไม่เขียนทับ: {ACCOUNTS_FILE}. "
+                "แก้ JSON หรือย้ายไฟล์ออกก่อน"
+            ) from None
+        if isinstance(existing, dict):
+            metadata = {k: v for k, v in existing.items() if k not in ("version", "accounts")}
+        backup = ACCOUNTS_FILE.with_name(ACCOUNTS_FILE.name + ".bak")
+        _atomic_write(backup, existing_text, 0o600)
+    payload = {**metadata, "version": REGISTRY_VERSION, "accounts": {k: reg[k] for k in sorted(reg)}}
     _atomic_write(ACCOUNTS_FILE, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o600)
+
+
+@contextlib.contextmanager
+def _registry_lock():
+    """Serialise registry read-modify-write across processes and threads.
+
+    `accounts.lock` stays on disk after the lock is released on purpose: creating
+    and deleting it every time would race another process opening the same path.
+    It is 600 and holds no lock once this context exits.
+    """
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = CONFIG_DIR / "accounts.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _mutate_registry(mutator) -> Any:
+    """Read-modify-write the registry under one exclusive lock.
+
+    Every mutator goes through here so a login, logout, or app-password setup
+    cannot race another one and lose an account.
+    """
+    with _registry_lock():
+        registry = load_registry()
+        result, changed = mutator(registry)
+        if changed:
+            save_registry(registry)
+        return result
 
 
 def register_account(alias: str, provider: str, email: str = "", **extra: Any) -> dict[str, Any]:
     """Add or update an account without ever storing token/password material."""
     if provider not in KNOWN_PROVIDERS:
         raise CliError(f"provider ไม่รู้จัก: {provider} (รองรับ: {', '.join(KNOWN_PROVIDERS)})")
-    registry = load_registry()
-    entry = registry.setdefault(alias, {})
-    entry.update(extra)
-    entry["provider"] = provider
-    if email:
-        entry["email"] = email
-    entry.setdefault("addedAt", time.time())
-    entry["updatedAt"] = time.time()
-    if provider == PROVIDER_IMAP:
-        entry["transport"] = "imap"
-    save_registry(registry)
-    return entry
+    def apply(registry: dict[str, dict[str, Any]]) -> tuple[dict[str, Any], bool]:
+        entry = registry.setdefault(alias, {})
+        entry.update(extra)
+        entry["provider"] = provider
+        if email:
+            entry["email"] = email
+        entry.setdefault("addedAt", time.time())
+        entry["updatedAt"] = time.time()
+        if provider == PROVIDER_IMAP:
+            entry["transport"] = "imap"
+        return entry, True
+
+    return _mutate_registry(apply)
 
 
 def configured_aliases() -> list[str]:
@@ -270,9 +344,36 @@ def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challe
         "state": state,
         "access_type": "offline",
         "prompt": "select_account consent",
-        "include_granted_scopes": "true",
+        # No include_granted_scopes: a new login must not inherit a broader
+        # consent from another app and report it as read-only.
     }
     return f"{AUTH_URL}?{urllib.parse.urlencode(params)}"
+
+
+def granted_scopes(tok: dict[str, Any]) -> list[str]:
+    return [scope for scope in str(tok.get("scope") or "").split() if scope]
+
+
+def check_readonly_scope(tok: dict[str, Any]) -> list[str]:
+    """Require every granted scope to be one this tool requested.
+
+    A token with no recorded scope fails closed: a legacy token may hold a
+    broader grant and there is no way to prove otherwise from the file.
+    """
+    granted = granted_scopes(tok)
+    if not granted:
+        raise CliError(
+            "token ไม่มีข้อมูล scope จึงยืนยัน read-only ไม่ได้ — "
+            "login ใหม่: auth login --account <alias>"
+        )
+    extra = [scope for scope in granted if scope not in SCOPES]
+    if extra:
+        raise CliError(
+            "token ได้สิทธิ์เกิน read-only: "
+            + ", ".join(extra)
+            + " — เพิกถอนสิทธิ์ที่ Google แล้ว login ใหม่ (ต้องมีแค่ gmail.readonly)"
+        )
+    return granted
 
 
 def _post_token(data: dict[str, str]) -> dict[str, Any]:
@@ -334,15 +435,18 @@ def refresh_access_token(client: dict[str, str], tok: dict[str, Any]) -> dict[st
     return tok
 
 
-def access_token_for(alias: str, client: dict[str, str] | None = None) -> str:
+def access_token_for(alias: str, client: dict[str, str] | None = None, save: bool = True) -> str:
     tok = load_token(alias)
+    check_readonly_scope(tok)
     if tok.get("access_token") and float(tok.get("expiry") or 0) > time.time() + 60:
         return tok["access_token"]
     if not tok.get("refresh_token"):
         raise CliError(f"token ของ '{alias}' หมดอายุและไม่มี refresh token — login ใหม่")
     client = client or load_client(None)
     tok = refresh_access_token(client, tok)
-    save_token(alias, tok)
+    check_readonly_scope(tok)
+    if save:
+        save_token(alias, tok)
     return tok["access_token"]
 
 
@@ -395,7 +499,9 @@ def gmail_request(alias: str, path: str, params: dict[str, Any] | None = None, r
                 tok = load_token(alias)
                 if tok.get("refresh_token"):
                     tok["expiry"] = 0
-                    save_token(alias, refresh_access_token(client, tok))
+                    refreshed = refresh_access_token(client, tok)
+                    check_readonly_scope(refreshed)
+                    save_token(alias, refreshed)
                     continue
             if exc.code == 429 and attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
@@ -548,7 +654,8 @@ def gmail_search(alias: str, query: str, max_results: int) -> list[dict[str, Any
 
 
 def gmail_get(alias: str, message_id: str) -> dict[str, Any]:
-    msg = gmail_request(alias, f"/messages/{message_id}", {"format": "full"})
+    safe_id = urllib.parse.quote(str(message_id), safe="")
+    msg = gmail_request(alias, f"/messages/{safe_id}", {"format": "full"})
     out = _summary(alias, msg)
     payload = msg.get("payload", {}) or {}
     out["headers"] = _headers(payload)
@@ -580,12 +687,7 @@ def _imap_password(entry: dict[str, Any]) -> str:
     path = Path(str(entry.get("passwordFile", ""))).expanduser()
     if not path.exists():
         raise CliError(f"ไม่พบไฟล์ app password: {path} — ขอรหัสใหม่หรือ auth app-password ใหม่")
-    try:
-        mode = stat.S_IMODE(path.stat().st_mode)
-        if mode & 0o077:
-            print(f"คำเตือน: {path} อ่านได้โดยกลุ่ม/คนอื่น (mode {oct(mode)}) — ควรเป็น 600", file=sys.stderr)
-    except OSError:
-        pass
+    _require_private(path, "ไฟล์ app password")
     value = path.read_text(encoding="utf-8").strip()
     if not value:
         raise CliError(f"ไฟล์ app password ว่าง: {path}")
@@ -903,6 +1005,12 @@ EMAIL_BACKENDS = {
 }
 
 
+def _require_configured(alias: str) -> None:
+    """A read command on an unknown alias must say so, not blame the client file."""
+    if alias not in configured_aliases():
+        raise CliError(f"ยังไม่ได้ตั้งค่าบัญชี '{alias}' — รัน auth login --account {alias} ก่อน")
+
+
 def email_backend(alias: str) -> dict[str, Any]:
     provider = account_provider(alias)
     if provider not in EMAIL_BACKENDS:
@@ -998,15 +1106,16 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
         raise CliError("ไม่ได้รับ authorization code")
 
     tok = exchange_code(client, result["code"], redirect_uri, verifier)
+    granted = check_readonly_scope(tok)
     tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
     tok["alias"] = alias
     tok["email"] = ""
-    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    tok["scope"] = " ".join(granted)
     save_token(alias, tok)
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
     if args.expect_email and email and email.lower() != args.expect_email.lower():
         print(f"คำเตือน: alias '{alias}' ผูกกับ {email} ไม่ตรงกับ --expect-email", file=sys.stderr)
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
@@ -1029,14 +1138,15 @@ def cmd_auth_complete(args: argparse.Namespace) -> int:
         raise CliError("URL ไม่มี authorization code")
     client = load_client(args.client_secret)
     tok = exchange_code(client, code, pending["redirect_uri"], pending["verifier"])
+    granted = check_readonly_scope(tok)
     tok["expiry"] = time.time() + int(tok.get("expires_in", 3600))
     tok["alias"] = alias
-    tok["scope"] = tok.get("scope", " ".join(SCOPES))
+    tok["scope"] = " ".join(granted)
     save_token(alias, tok)
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=SCOPES, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
     try:
         pending_path.unlink()
     except OSError:
@@ -1074,16 +1184,22 @@ def cmd_auth_app_password(args: argparse.Namespace) -> int:
             token.logout()
         except Exception:
             pass
-    registry = load_registry()
-    registry[alias] = entry
-    save_registry(registry)
+    def put(registry: dict[str, dict[str, Any]]) -> tuple[None, bool]:
+        registry[alias] = entry
+        return None, True
+
+    _mutate_registry(put)
     print(f"เชื่อมต่อ IMAP แล้ว: {alias} ({entry['email']}) — All Mail {count} ข้อความ, อ่านอย่างเดียว")
     print(f"ทะเบียน: {ACCOUNTS_FILE} (เก็บแค่ path ของรหัสผ่าน ไม่คัดลอกตัวรหัส)")
     return 0
 
 
-def _check_credential(alias: str) -> tuple[bool, str]:
-    """Make a real read-only call to prove the stored credential still works."""
+def _check_credential(alias: str, save: bool = True) -> tuple[bool, str]:
+    """Make a real read-only call to prove the stored credential still works.
+
+    `save=False` keeps the probe side-effect free: a refreshed access token is
+    used in memory but never written back (used by `doctor --check`).
+    """
     provider = account_provider(alias)
     try:
         if provider == PROVIDER_IMAP:
@@ -1098,7 +1214,7 @@ def _check_credential(alias: str) -> tuple[bool, str]:
                 except Exception:
                     pass
             return True, "อ่าน All Mail ได้"
-        access_token_for(alias)
+        access_token_for(alias, save=save)
         return True, "token ใช้งานได้"
     except CliError as exc:
         return False, str(exc)
@@ -1117,7 +1233,9 @@ def cmd_auth_status(args: argparse.Namespace) -> int:
                     "account": alias,
                     "email": entry.get("email", ""),
                     "provider": provider,
-                    "status": "ready" if pw.exists() else "missing-password",
+                    "status": (
+                        "insecure" if pw.exists() and not _mode_ok(pw) else ("ready" if pw.exists() else "missing-password")
+                    ),
                     "credential": str(pw),
                     "mode": oct(stat.S_IMODE(pw.stat().st_mode)) if pw.exists() else "",
                     "private": _mode_ok(pw) if pw.exists() else False,
@@ -1137,7 +1255,23 @@ def cmd_auth_status(args: argparse.Namespace) -> int:
                     }
                 )
                 continue
-            tok = load_token(alias)
+            try:
+                tok = load_token(alias)
+            except CliError as exc:
+                # Status must still render when a token file is unsafe to read.
+                rows.append(
+                    {
+                        "account": alias,
+                        "email": entry.get("email", ""),
+                        "provider": provider,
+                        "status": "insecure",
+                        "credential": str(path),
+                        "mode": oct(stat.S_IMODE(path.stat().st_mode)),
+                        "private": False,
+                        "detail": str(exc),
+                    }
+                )
+                continue
             expiry = float(tok.get("expiry") or 0)
             rows.append(
                 {
@@ -1175,6 +1309,19 @@ def cmd_accounts_list(args: argparse.Namespace) -> int:
     return cmd_auth_status(argparse.Namespace(account="all", json=args.json, check=args.check))
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    """One read-only health report: credentials, client, DBs, permissions, disk."""
+    from . import doctor
+
+    account = _check_alias(args.account)
+    report = doctor.run_checks(account=account, check=args.check)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(doctor.render_text(report))
+    return 0 if report["healthy"] else 1
+
+
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Run the read-only MCP server over stdio."""
     from . import mcp_server
@@ -1187,17 +1334,16 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("logout ต้องระบุ alias เดียว")
-    registry = load_registry()
     provider = account_provider(alias)
+
+    def drop(registry: dict[str, dict[str, Any]]) -> tuple[bool, bool]:
+        removed = registry.pop(alias, None) is not None
+        return removed, removed
+
+    _mutate_registry(drop)
     if provider == PROVIDER_IMAP:
-        if alias in registry:
-            del registry[alias]
-            save_registry(registry)
         print(f"ถอดบัญชี IMAP '{alias}' ออกจากทะเบียนแล้ว (ไฟล์รหัสผ่านยังอยู่ — ลบเองได้ถ้าต้องการ)")
         return 0
-    if alias in registry:
-        del registry[alias]
-        save_registry(registry)
     path = token_path(alias)
     if not path.exists():
         print(f"ไม่มี token ของ '{alias}'")
@@ -1213,20 +1359,31 @@ def cmd_auth_logout(args: argparse.Namespace) -> int:
 
 def cmd_gmail_search(args: argparse.Namespace) -> int:
     aliases = resolve_accounts(args.account)
+    # --max is user input; cap it so one call cannot ask Gmail for everything.
+    limit = max(1, min(int(args.max), 500))
     if getattr(args, "local", False):
         accounts = None if args.account == "all" else aliases
-        conn = mailindex.connect(args.db)
+        conn = mailindex.connect(args.db, create=False)
         try:
-            rows = mailindex.search(conn, accounts, args.query, args.max)
+            rows = mailindex.search(conn, accounts, args.query, limit)
         finally:
             conn.close()
+        ignored = mailindex.unsupported_operators(args.query)
+        if ignored:
+            print(
+                "คำเตือน: index ในเครื่องไม่รองรับ operator: "
+                + ", ".join(ignored)
+                + " (ใช้การค้นแบบ remote ถ้าต้องการ)",
+                file=sys.stderr,
+            )
     else:
         rows: list[dict[str, Any]] = []
         for alias in aliases:
+            _require_configured(alias)
             backend = email_backend(alias)
-            rows.extend(backend["search"](alias, args.query, args.max))
+            rows.extend(backend["search"](alias, args.query, limit))
         rows.sort(key=lambda r: r.get("date", ""), reverse=True)
-        rows = rows[: args.max]
+        rows = rows[:limit]
     if args.json:
         print(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
@@ -1244,6 +1401,7 @@ def _find_in_all(account: str, fn) -> Any:
     aliases = resolve_accounts(account)
     last_error: CliError | None = None
     for alias in aliases:
+        _require_configured(alias)
         try:
             return fn(alias)
         except CliError as exc:
@@ -1309,7 +1467,7 @@ def cmd_index_sync(args: argparse.Namespace) -> int:
 
 def cmd_index_status(args: argparse.Namespace) -> int:
     accounts = None if args.account == "all" else [_check_alias(args.account)]
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False)
     try:
         data = mailindex.stats(conn, accounts)
     finally:
@@ -1328,7 +1486,7 @@ def cmd_index_status(args: argparse.Namespace) -> int:
 
 def cmd_index_attachments(args: argparse.Namespace) -> int:
     accounts = None if args.account == "all" else [_check_alias(args.account)]
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False)
     try:
         rows = mailindex.search_attachments(conn, accounts, name=args.name, mime=args.mime, limit=args.limit)
     finally:
@@ -1345,13 +1503,24 @@ def cmd_index_attachments(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_index_rebuild(args: argparse.Namespace) -> int:
+    """Rebuild the full-text index from the cached messages (no remote call)."""
+    conn = mailindex.connect(args.db)
+    try:
+        count = mailindex.rebuild_fts(conn)
+    finally:
+        conn.close()
+    print(f"rebuild full-text index จาก {count} ข้อความ — DB: {args.db or mailindex.default_db()}")
+    return 0
+
+
 def cmd_index_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("index forget ต้องระบุ alias เดียว")
-    conn = mailindex.connect(args.db)
+    conn = mailindex.connect(args.db, create=False, readonly=False)
     try:
-        removed = mailindex.forget(conn, alias)
+        removed = mailindex.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:
         conn.close()
     print(f"ลบ index ของ '{alias}' แล้ว {removed} ข้อความ (เมลจริงไม่ถูกแตะ)")
@@ -1389,7 +1558,7 @@ def cmd_photos_index(args: argparse.Namespace) -> int:
 
 def cmd_photos_search(args: argparse.Namespace) -> int:
     accounts = _photo_accounts(args.account)
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False)
     try:
         rows = photos.search(
             conn,
@@ -1423,7 +1592,7 @@ def cmd_photos_search(args: argparse.Namespace) -> int:
 
 def cmd_photos_stats(args: argparse.Namespace) -> int:
     accounts = _photo_accounts(args.account)
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False)
     try:
         data = photos.stats(conn, accounts)
     finally:
@@ -1447,9 +1616,9 @@ def cmd_photos_forget(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("forget ต้องระบุ alias เดียว")
-    conn = photos.connect(args.db)
+    conn = photos.connect(args.db, create=False, readonly=False)
     try:
-        removed = photos.forget(conn, alias)
+        removed = photos.forget(conn, alias, vacuum=getattr(args, "vacuum", False))
     finally:
         conn.close()
     print(f"ลบ index ของ '{alias}' แล้ว {removed} แถว (ไฟล์รูปไม่ถูกแตะ)")
@@ -1509,6 +1678,12 @@ def build_parser() -> argparse.ArgumentParser:
     mcp = sub.add_parser("mcp", help="เริ่ม MCP server แบบ stdio (อ่านอย่างเดียว)")
     mcp.set_defaults(func=cmd_mcp)
 
+    doctor_p = sub.add_parser("doctor", help="ตรวจสุขภาพแบบ read-only: credential, DB, สิทธิ์ไฟล์, ดิสก์")
+    doctor_p.add_argument("--account", default="all", help="alias เดียว หรือ all (ค่าเริ่มต้น)")
+    doctor_p.add_argument("--json", action="store_true", help="ผลเป็น JSON")
+    doctor_p.add_argument("--check", action="store_true", help="ยิงตรวจ Gmail แบบ read-only ด้วย (ปกติเป็น offline)")
+    doctor_p.set_defaults(func=cmd_doctor)
+
     gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
     gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)
 
@@ -1559,9 +1734,14 @@ def build_parser() -> argparse.ArgumentParser:
     iatt.add_argument("--db")
     iatt.set_defaults(func=cmd_index_attachments)
 
+    irebuild = isub.add_parser("rebuild", help="สร้าง full-text index ใหม่จาก messages ที่ cache ไว้")
+    irebuild.add_argument("--db")
+    irebuild.set_defaults(func=cmd_index_rebuild)
+
     iforget = isub.add_parser("forget", help="ลบ index ของบัญชี")
     iforget.add_argument("--account", required=True)
     iforget.add_argument("--db")
+    iforget.add_argument("--vacuum", action="store_true", help="VACUUM หลังลบ ให้ข้อความเดิมไม่ค้างในไฟล์")
     iforget.set_defaults(func=cmd_index_forget)
 
     photos_p = sub.add_parser("photos", help="Google Photos จาก Takeout export (offline index)")
@@ -1594,6 +1774,7 @@ def build_parser() -> argparse.ArgumentParser:
     pforget = psub.add_parser("forget", help="ลบ index ของบัญชี (ไม่แตะไฟล์รูป)")
     pforget.add_argument("--account", required=True)
     pforget.add_argument("--db")
+    pforget.add_argument("--vacuum", action="store_true", help="VACUUM หลังลบ ให้ข้อมูลเดิมไม่ค้างในไฟล์")
     pforget.set_defaults(func=cmd_photos_forget)
 
     return p
@@ -1605,6 +1786,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.func(args))
     except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except (sqlite3.Error, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

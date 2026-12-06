@@ -39,7 +39,7 @@ No dependencies beyond Python 3.10+.
 git clone <this repo> google-multi
 cd google-multi
 ./bin/google-multi --help
-python3 -m unittest discover -s tests -v     # 26 tests
+python3 -m unittest discover -s tests -v     # 141 tests
 ```
 
 Optional: `pipx install .` exposes `google-multi` on `PATH`.
@@ -148,9 +148,26 @@ id.
 "$BIN" index forget --account oatrice-dev
 ```
 
+`index rebuild` rebuilds the full-text index from the cached rows when a search
+returns nothing but rows exist (for example after `delete-all` or a manual SQL
+fix); `doctor` reports that state with the same remedy.
+
 `--full` also fetches the body and attachment metadata (slower). Without it the
 index stores headers and snippet. Thai queries fall back to a substring match
 because FTS5 tokenisation does not split Thai text.
+
+## Credential permissions and retention
+
+The default data directory is created and kept `700`; a directory you pass with
+`--db`/`GOOGLE_MULTI_DATA` is never re-moded — a loose mode only produces a
+warning, because it may be shared on purpose.
+
+A token, OAuth client, or app-password file that is readable by group/other is
+refused with a `chmod 600` remedy; `auth status` still lists it as `insecure` so
+you can fix it. A token with no recorded `scope` (from an older version) is not
+trusted as read-only: run `auth login` again. `index forget --vacuum` /
+`photos forget --vacuum` compact the SQLite file after deleting rows, so the
+removed text does not linger in free pages.
 
 ## MCP server (optional)
 
@@ -213,12 +230,34 @@ through `EMAIL_BACKENDS` in `google_multi/cli.py`. To add a new email provider:
 is already source-agnostic: `photos index --source <dir|zip>` accepts any Takeout
 export, so a new Google account needs no code at all — only a new export.
 
+## Health check (`doctor`)
+
+One read-only report instead of five separate commands. Nothing is created or
+moved; only `--check` touches the network.
+
+```bash
+google-multi doctor                    # offline, ทุกบัญชี
+google-multi doctor --account oatrice  # บัญชีเดียว
+google-multi doctor --json             # สำหรับ agent
+google-multi doctor --check            # ตรวจ Gmail จริงแบบ read-only (OAuth/IMAP)
+```
+
+ตรวจ: ทะเบียน alias/provider · ไฟล์ credential และ mode 600 · OAuth client
+(ต้อง parse ได้และมี client_id/client_secret) · ตารางที่จำเป็นของ mail/photo
+index + `PRAGMA integrity_check` + FTS/messages sync · สิทธิ์ config/tokens/data dir (700) · พื้นที่ดิสก์
+· (เฉพาะ `--check`) การเรียก Gmail แบบอ่านเท่านั้น และไม่เขียน token ทับ
+
+แต่ละรายการคืน `ok` / `warn` / `fail` พร้อม remedy หนึ่งบรรทัด; exit `0` เมื่อ
+ไม่มี fail, `1` เมื่อมี fail, `2` เมื่อ argument ผิด. Output ไม่มี token,
+password, หรือ client secret — แสดงแค่ path
+
 ## Where state lives
 
 | Path | Content | Mode |
 | --- | --- | --- |
 | `~/.config/google-multi-agent/tokens/<alias>.json` | OAuth tokens | 600 |
 | `~/.config/google-multi-agent/accounts.json` | registry v2: alias → provider, email, credential path | 600 |
+| `~/.config/google-multi-agent/accounts.json.bak` | previous registry, written before every change | 600 |
 | `~/.config/google-multi-agent/*.password` | app passwords | 600 |
 | `~/.config/google-multi-agent/client_secret.json` | OAuth client | 600 |
 | `~/.local/share/google-multi-agent/photos.sqlite` | photo index | user |

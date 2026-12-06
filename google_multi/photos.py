@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
+import sys
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,11 +52,101 @@ def default_db() -> Path:
     return root / "photos.sqlite"
 
 
-def connect(db_path: str | Path | None = None) -> sqlite3.Connection:
+class IndexNotFound(FileNotFoundError):
+    """The photo index does not exist; a read command must not create it."""
+
+
+_WARNED_LOOSE_DIRS: set[str] = set()
+
+
+def _warn_loose_dir(path: Path) -> None:
+    key = str(path)
+    if key in _WARNED_LOOSE_DIRS:
+        return
+    _WARNED_LOOSE_DIRS.add(key)
+    print(
+        f"คำเตือน: ไม่เปลี่ยนสิทธิ์โฟลเดอร์ที่ผู้ใช้กำหนดเอง {path} "
+        f"(mode {oct(stat.S_IMODE(path.stat().st_mode))}) — พิจารณา chmod 700",
+        file=sys.stderr,
+    )
+
+
+MEDIA_COLUMNS = (
+    "account",
+    "source",
+    "member",
+    "filename",
+    "taken_at",
+    "created_at",
+    "make",
+    "model",
+    "title",
+    "description",
+    "width",
+    "height",
+    "bytes",
+)
+
+
+def _missing_columns(conn: sqlite3.Connection) -> list[str]:
+    present = {str(row[1]) for row in conn.execute("PRAGMA table_info(media)")}
+    return [name for name in MEDIA_COLUMNS if name not in present]
+
+
+def connect(
+    db_path: str | Path | None = None,
+    create: bool = True,
+    readonly: bool | None = None,
+) -> sqlite3.Connection:
+    """Open the photo index.
+
+    `create=False` never creates the file or runs DDL. `readonly` defaults to
+    `not create`; `forget` passes `False` so it can delete rows.
+    """
     path = Path(db_path).expanduser() if db_path else default_db()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    default_dir = default_db().parent
+    created_dir = not path.parent.exists()
+    if not path.exists():
+        if not create:
+            raise IndexNotFound(f"ไม่พบ photo index: {path} — รัน photos index ก่อน")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if created_dir or path.parent == default_dir:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+    elif path.parent.stat().st_mode & 0o077:
+        _warn_loose_dir(path.parent)
+    readonly = (not create) if readonly is None else readonly
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
+    if not create:
+        has_media = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='media'"
+        ).fetchone()
+        missing = _missing_columns(conn) if has_media else list(MEDIA_COLUMNS)
+        if missing:
+            conn.close()
+            raise IndexNotFound(
+                f"schema ของ photo index เก่า/ไม่ครบ (ขาด {', '.join(missing)}) — "
+                f"รัน photos index ก่อน ({path})"
+            )
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA secure_delete=ON")
+        if readonly:
+            # Defence in depth: even a bug in a read command cannot write.
+            conn.execute("PRAGMA query_only=ON")
+        return conn
+    try:
+        os.chmod(path, 0o600)  # before WAL/schema so every side file inherits it
+    except OSError:
+        pass
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.DatabaseError:
+        pass
+    conn.execute("PRAGMA secure_delete=ON")
     conn.executescript(SCHEMA)
     return conn
 
@@ -152,6 +244,7 @@ def index_source(
     account: str,
     source: str | Path,
     progress: Any = None,
+    commit_every: int = 500,
 ) -> dict[str, int]:
     src = Path(source).expanduser()
     if not src.exists():
@@ -175,6 +268,8 @@ def index_source(
             stats["media"] += 1
             stats["with_exif"] += 1 if exif.get("model") else 0
             stats["added" if _upsert(conn, row) else "updated"] += 1
+            if commit_every > 0 and stats["media"] % commit_every == 0:
+                conn.commit()
             if progress and stats["media"] % 500 == 0:
                 progress(stats)
     elif zipfile.is_zipfile(src):
@@ -195,6 +290,8 @@ def index_source(
                 stats["media"] += 1
                 stats["with_exif"] += 1 if exif.get("model") else 0
                 stats["added" if _upsert(conn, row) else "updated"] += 1
+                if commit_every > 0 and stats["media"] % commit_every == 0:
+                    conn.commit()
                 if progress and stats["media"] % 500 == 0:
                     progress(stats)
     else:
@@ -269,7 +366,10 @@ def stats(conn: sqlite3.Connection, accounts: Iterable[str] | None) -> dict[str,
     return {"accounts": [dict(r) for r in rows], "top_cameras": [dict(r) for r in top]}
 
 
-def forget(conn: sqlite3.Connection, account: str) -> int:
+def forget(conn: sqlite3.Connection, account: str, vacuum: bool = False) -> int:
+    """Delete one account's rows; `vacuum=True` compacts away the deleted text."""
     cur = conn.execute("DELETE FROM media WHERE account=?", (account,))
     conn.commit()
+    if vacuum:
+        conn.execute("VACUUM")
     return cur.rowcount
