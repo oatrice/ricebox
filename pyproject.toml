@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "google-multi"
-version = "0.5.0"
-description = "Personal multi-account read-first Gmail and Google Photos CLI for a headless host"
+version = "0.6.0"
+description = "Personal multi-account read-only Gmail, Google Photos, and Drive CLI for a headless host"
 requires-python = ">=3.10"
 license = { text = "Private" }
 dependencies = []
