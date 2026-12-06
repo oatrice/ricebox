@@ -1,9 +1,18 @@
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 stages:
   - test
 
 test:
   stage: test
   image: python:3.12-slim
+  tags:
+    - macbook
+  timeout: 10 minutes
+  interruptible: true
   script:
     - python3 -m unittest discover -s tests -v
     - python3 -m compileall -q google_multi bin
