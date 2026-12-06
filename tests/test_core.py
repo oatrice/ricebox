@@ -39,6 +39,44 @@ class HelperTests(unittest.TestCase):
         self.assertNotIn("gmail.modify", url)
         self.assertNotIn("mail.google.com", url)
 
+    def test_auth_login_reads_port_before_socket_closes(self):
+        """A closed socket raises EBADF on getsockname; read the port inside."""
+        import argparse
+
+        class FakeSocket:
+            def __init__(self):
+                self.closed = False
+                self.addr = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.closed = True
+
+            def setsockopt(self, *_):
+                return None
+
+            def bind(self, addr):
+                self.addr = addr
+
+            def getsockname(self):
+                if self.closed:
+                    raise OSError(9, "Bad file descriptor")
+                return ("127.0.0.1", 43210)
+
+        fake = FakeSocket()
+        args = argparse.Namespace(
+            account="main", client_secret=None, port=0, timeout=1,
+            no_wait=False, open=False, expect_email=None, source="gmail",
+        )
+        with mock.patch.object(cli.socket, "socket", return_value=fake), \
+             mock.patch.object(cli, "load_client", return_value={"client_id": "c", "client_secret": "s"}), \
+             mock.patch.object(cli, "HTTPServer", side_effect=RuntimeError("stop")):
+            with self.assertRaises(RuntimeError):
+                cli.cmd_auth_login(args)
+        self.assertEqual(fake.addr, ("127.0.0.1", 0))
+
     def test_body_prefers_plain_over_html(self):
         payload = {
             "mimeType": "multipart/alternative",
