@@ -23,12 +23,14 @@
    - ให้ผู้ใช้วาง token ในฟอร์มลับหรือพิมพ์เอง ห้ามให้วางในแชท
 2) clone repo ถ้ายังไม่มี แล้วรัน:
    scripts/mac/setup-gitlab-runner.sh
-   (ปล่อยให้สคริปต์ถาม token แบบซ่อน input; อย่าใส่ token ใน command line หรือ shell history)
+   (สคริปต์เขียน config แยกที่ ~/.gitlab-runner/ricebox.toml; ปล่อยให้ถาม token แบบซ่อน input)
 3) ตรวจ:
-   - gitlab-runner verify ผ่าน
+   - gitlab-runner verify --config ~/.gitlab-runner/ricebox.toml ผ่าน
    - launchctl print gui/$(id -u)/com.gitlab-runner.ricebox แสดง state running
+   - scripts/mac/runner-health.sh ผ่าน (หรือมีแต่ warn ที่ยอมรับได้)
    - หน้า Runners ใน GitLab ขึ้น online และมี tag macbook
    - Docker Desktop ตั้ง "Start Docker Desktop when you sign in"
+   - ห้ามรัน gitlab-runner run โดยไม่ระบุ --config เพราะจะสตาร์ท runner อื่นใน config.toml
 4) ทดสอบ:
    - รัน scripts/mac/ci-local.sh ก่อน (ต้องเขียว)
    - ตรวจว่า .gitlab-ci.yml มี tags: [macbook], timeout: 10 minutes, interruptible: true

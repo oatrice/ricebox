@@ -19,11 +19,17 @@
 #   GITLAB_RUNNER_TOKEN runner authentication token (only for automation; prefer the prompt)
 #   CI_IMAGE            default python:3.12-slim
 #   RUNNER_DESCRIPTION  default macbook-docker-<hostname>
+#   RUNNER_CONFIG       default ~/.gitlab-runner/ricebox.toml (separate from config.toml)
 set -euo pipefail
 
 GITLAB_URL="${GITLAB_URL:-https://gitlab.com}"
 CI_IMAGE="${CI_IMAGE:-python:3.12-slim}"
 RUNNER_DESCRIPTION="${RUNNER_DESCRIPTION:-macbook-docker-$(hostname -s)}"
+RUNNER_CONFIG="${RUNNER_CONFIG:-$HOME/.gitlab-runner/ricebox.toml}"
+case "$RUNNER_CONFIG" in
+  /*) ;;
+  *) fail "RUNNER_CONFIG must be an absolute path: $RUNNER_CONFIG" ;;
+esac
 PLIST_LABEL="com.gitlab-runner.ricebox"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 LOG_DIR="$HOME/Library/Logs"
@@ -57,7 +63,10 @@ fi
 [[ -n "${GITLAB_RUNNER_TOKEN:-}" ]] || fail "No runner token provided."
 
 echo "==> Registering runner '$RUNNER_DESCRIPTION'"
+mkdir -p "$(dirname "$RUNNER_CONFIG")"
+chmod 700 "$(dirname "$RUNNER_CONFIG")"
 "$RUNNER_BIN" register \
+  --config "$RUNNER_CONFIG" \
   --non-interactive \
   --url "$GITLAB_URL" \
   --token "$GITLAB_RUNNER_TOKEN" \
@@ -67,7 +76,7 @@ echo "==> Registering runner '$RUNNER_DESCRIPTION'"
   --docker-privileged=false \
   --docker-pull-policy always
 
-CONFIG="$HOME/.gitlab-runner/config.toml"
+CONFIG="$RUNNER_CONFIG"
 [[ -f "$CONFIG" ]] || fail "Registration finished but $CONFIG is missing."
 chmod 600 "$CONFIG"
 
@@ -86,6 +95,8 @@ cat > "$PLIST_PATH" <<PLIST
   <array>
     <string>$RUNNER_BIN</string>
     <string>run</string>
+    <string>--config</string>
+    <string>$RUNNER_CONFIG</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -118,7 +129,7 @@ if ! launchctl print "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null | grep -q 'state = 
   echo "WARNING: launchd job is not running yet. Check: $LOG_DIR/gitlab-runner-ricebox.error.log" >&2
 fi
 
-if ! "$RUNNER_BIN" verify; then
+if ! "$RUNNER_BIN" verify --config "$RUNNER_CONFIG"; then
   echo "WARNING: runner did not verify yet. Registration may still be propagating; check the GitLab Runners page." >&2
 fi
 
@@ -134,7 +145,9 @@ Next:
   4. Keep Docker Desktop running and enable "Start Docker Desktop when you sign in".
   5. If the Mac sleeps, jobs stay pending; set the project pending timeout
      so they fail visibly instead of hanging.
+  6. Health check: scripts/mac/runner-health.sh (add --ci to run the suite).
 
 Logs (mode 600, no rotation): ~/Library/Logs/gitlab-runner-ricebox.log
 Stop: launchctl bootout gui/$(id -u)/com.gitlab-runner.ricebox
 NEXT
+echo "Config: $RUNNER_CONFIG (mode 600; other runners in config.toml are not started)"

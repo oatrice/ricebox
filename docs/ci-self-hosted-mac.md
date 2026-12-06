@@ -55,10 +55,13 @@ scripts/mac/setup-gitlab-runner.sh
 1. ตรวจ Docker Desktop กำลังรัน
 2. ติดตั้ง `gitlab-runner` ผ่าน Homebrew ถ้ายังไม่มี
 3. ลงทะเบียนแบบ Docker executor ด้วย image `python:3.12-slim` และ `--docker-pull-policy always`
-4. สร้าง LaunchAgent `com.gitlab-runner.ricebox` ให้เริ่มเองตอน login (umask 077, log mode 600)
-5. ตรวจ launchd state และ `gitlab-runner verify`
+4. เขียน config แยกที่ `~/.gitlab-runner/ricebox.toml` (mode 600) — **ไม่ใช้ `config.toml`**
+5. สร้าง LaunchAgent `com.gitlab-runner.ricebox` ที่รัน `gitlab-runner run --config ~/.gitlab-runner/ricebox.toml` (umask 077, log mode 600)
+6. ตรวจ launchd state และ `gitlab-runner verify --config`
 
-ไม่ต้องใช้ `sudo`; config อยู่ที่ `~/.gitlab-runner/config.toml` mode `600`
+ไม่ต้องใช้ `sudo`
+
+> **ทำไมต้องแยก config:** `~/.gitlab-runner/config.toml` บนเครื่องนี้มี runner อีก 5 ตัวของโปรเจกต์อื่น ถ้ารัน `gitlab-runner run` แบบไม่ระบุ `--config` มันจะสตาร์ททั้งหมดพร้อมกัน — เสี่ยงกิน resource และคิวชนกัน
 
 ### 3) เลือกให้ job มาที่ Mac
 
@@ -91,6 +94,30 @@ scripts/mac/setup-gitlab-runner.sh
 
 ถ้า job ยัง `pending`: ตรวจว่า runner online, Docker รันอยู่, และ tag ตรงกับ `macbook`
 
+### 5) ตรวจสุขภาพ runner
+
+บน Mac:
+
+```sh
+scripts/mac/runner-health.sh          # launchd + config + verify + Docker + GitLab API
+scripts/mac/runner-health.sh --ci     # เพิ่มรันเทสต์ใน Docker
+```
+
+หรือเช็กมือ:
+
+```sh
+launchctl print gui/$(id -u)/com.gitlab-runner.ricebox | grep 'state = running'
+gitlab-runner verify --config ~/.gitlab-runner/ricebox.toml
+docker info --format '{{.ServerVersion}}'
+```
+
+ฝั่ง GitLab (จากที่ไหนก็ได้):
+
+```sh
+glab api "projects/oatricedev%2Fricebox/runners?per_page=100" \
+  | python3 -c "import sys,json;[print(r['id'],r.get('description'),r['online'],r.get('tag_list')) for r in json.load(sys.stdin) if 'macbook' in (r.get('tag_list') or [])]"
+```
+
 ## ข้อจำกัดที่ต้องรู้
 
 - **Mac ต้องตื่นและออนไลน์** ตอน pipeline วิ่ง; เครื่องหลับ = job ค้าง
@@ -105,6 +132,7 @@ scripts/mac/setup-gitlab-runner.sh
 ```sh
 launchctl bootout gui/$(id -u)/com.gitlab-runner.ricebox
 rm ~/Library/LaunchAgents/com.gitlab-runner.ricebox.plist
+rm ~/.gitlab-runner/ricebox.toml
 ```
 
 แล้วลบ runner ใน GitLab (Settings → CI/CD → Runners)
