@@ -1544,15 +1544,25 @@ def cmd_photos_index(args: argparse.Namespace) -> int:
         raise CliError("index ต้องระบุ alias เดียว (แท็กว่า export นี้เป็นของบัญชีไหน)")
     conn = photos.connect(args.db)
     try:
-        total = {"media": 0, "added": 0, "updated": 0, "with_exif": 0}
+        total = {"media": 0, "added": 0, "updated": 0, "moved": 0, "skipped": 0, "with_exif": 0}
+        if args.prune_missing:
+            total["missing"] = 0
         for source in args.source:
-            stats = photos.index_source(conn, alias, source)
+            stats = photos.index_source(conn, alias, source, prune_missing=args.prune_missing)
             for key in total:
                 total[key] += stats.get(key, 0)
-            print(f"  {source}: {stats['media']} ไฟล์ (ใหม่ {stats['added']}, อัปเดต {stats['updated']}, มี EXIF รุ่นกล้อง {stats['with_exif']})")
+            print(
+                f"  {source}: {stats['media']} ไฟล์ (ใหม่ {stats['added']}, อัปเดต {stats['updated']}, "
+                f"ย้าย {stats['moved']}, ข้าม {stats['skipped']}, มี EXIF รุ่นกล้อง {stats['with_exif']})"
+            )
+            if args.prune_missing:
+                print(f"    mark missing: {stats['missing']} ไฟล์ (ไม่ลบจริง)")
     finally:
         conn.close()
-    print(f"รวม: {total['media']} ไฟล์ (ใหม่ {total['added']}, อัปเดต {total['updated']}) — DB: {args.db or photos.default_db()}")
+    print(
+        f"รวม: {total['media']} ไฟล์ (ใหม่ {total['added']}, อัปเดต {total['updated']}, "
+        f"ย้าย {total['moved']}, ข้าม {total['skipped']}) — DB: {args.db or photos.default_db()}"
+    )
     return 0
 
 
@@ -1569,6 +1579,7 @@ def cmd_photos_search(args: argparse.Namespace) -> int:
             date_to=args.date_to,
             limit=args.limit,
             ascending=args.ascending,
+            include_missing=args.include_missing,
         )
     finally:
         conn.close()
@@ -1751,6 +1762,11 @@ def build_parser() -> argparse.ArgumentParser:
     pindex.add_argument("--account", required=True, help="alias ของบัญชีเจ้าของ export")
     pindex.add_argument("--source", required=True, action="append", help="โฟลเดอร์ที่แตกแล้ว หรือ .zip (ใช้ซ้ำได้)")
     pindex.add_argument("--db", help="path ของ SQLite (ค่าเริ่มต้นใน ~/.local/share)")
+    pindex.add_argument(
+        "--prune-missing",
+        action="store_true",
+        help="mark ไฟล์ที่หายไปว่า missing (ไม่ลบ) และซ่อนจากผลค้นหา",
+    )
     pindex.set_defaults(func=cmd_photos_index)
 
     psearch = psub.add_parser("search", help="ค้นรูปจาก index")
@@ -1761,6 +1777,7 @@ def build_parser() -> argparse.ArgumentParser:
     psearch.add_argument("--to", dest="date_to", help="YYYY-MM-DD")
     psearch.add_argument("--limit", type=int, default=50)
     psearch.add_argument("--ascending", action="store_true", help="เรียงเก่าไปใหม่ (หา 'ครั้งแรก')")
+    psearch.add_argument("--include-missing", action="store_true", help="รวมไฟล์ที่ถูก mark ว่า missing")
     psearch.add_argument("--json", action="store_true")
     psearch.add_argument("--db")
     psearch.set_defaults(func=cmd_photos_search)

@@ -8,11 +8,13 @@ agent can answer "when did I first shoot with this camera" without the cloud.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import stat
 import sys
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +42,9 @@ CREATE TABLE IF NOT EXISTS media (
   width INTEGER,
   height INTEGER,
   bytes INTEGER,
+  content_hash TEXT,
+  source_mtime INTEGER,
+  missing_at TEXT,
   PRIMARY KEY (account, source, member)
 );
 CREATE INDEX IF NOT EXISTS idx_media_taken ON media(taken_at);
@@ -91,6 +96,28 @@ MEDIA_COLUMNS = (
 def _missing_columns(conn: sqlite3.Connection) -> list[str]:
     present = {str(row[1]) for row in conn.execute("PRAGMA table_info(media)")}
     return [name for name in MEDIA_COLUMNS if name not in present]
+
+
+NEW_COLUMNS = (
+    ("content_hash", "TEXT"),
+    ("source_mtime", "INTEGER"),
+    ("missing_at", "TEXT"),
+)
+
+
+def _columns(conn: sqlite3.Connection, table: str = "media") -> set[str]:
+    return {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add the incremental-index columns to a v0.3 database without losing rows."""
+    present = _columns(conn)
+    for name, ddl in NEW_COLUMNS:
+        if name not in present:
+            conn.execute(f"ALTER TABLE media ADD COLUMN {name} {ddl}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_hash ON media(account, content_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_media_missing ON media(missing_at)")
+    conn.commit()
 
 
 def connect(
@@ -148,6 +175,7 @@ def connect(
         pass
     conn.execute("PRAGMA secure_delete=ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -189,28 +217,20 @@ def _head(stream: Any, limit: int = 262144) -> bytes:
             pass
 
 
-def _upsert(conn: sqlite3.Connection, row: dict[str, Any]) -> bool:
-    """Insert or update one media row. Returns True when a new row was added."""
-    cur = conn.execute(
-        "SELECT 1 FROM media WHERE account=? AND source=? AND member=?",
-        (row["account"], row["source"], row["member"]),
-    )
-    exists = cur.fetchone() is not None
-    conn.execute(
-        """
-        INSERT INTO media (account, source, member, filename, taken_at, created_at, make, model,
-                           title, description, width, height, bytes)
-        VALUES (:account, :source, :member, :filename, :taken_at, :created_at, :make, :model,
-                :title, :description, :width, :height, :bytes)
-        ON CONFLICT(account, source, member) DO UPDATE SET
-          filename=excluded.filename, taken_at=excluded.taken_at, created_at=excluded.created_at,
-          make=excluded.make, model=excluded.model, title=excluded.title,
-          description=excluded.description, width=excluded.width, height=excluded.height,
-          bytes=excluded.bytes
-        """,
-        row,
-    )
-    return not exists
+def _hash_stream(stream: Any) -> str:
+    """sha256 of a stream in 1 MiB chunks: never loads a whole photo."""
+    digest = hashlib.sha256()
+    while True:
+        chunk = stream.read(1024 * 1024)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hash_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return _hash_stream(fh)
 
 
 def _row(
@@ -221,6 +241,8 @@ def _row(
     size: int | None,
     meta: dict[str, Any],
     exif: dict[str, Any],
+    content_hash: str = "",
+    source_mtime: int | None = None,
 ) -> dict[str, Any]:
     return {
         "account": account,
@@ -236,7 +258,99 @@ def _row(
         "width": exif.get("width"),
         "height": exif.get("height"),
         "bytes": size,
+        "content_hash": content_hash,
+        "source_mtime": source_mtime,
     }
+
+
+def _insert_or_update(conn: sqlite3.Connection, row: dict[str, Any]) -> None:
+    conn.execute(
+        """
+        INSERT INTO media (account, source, member, filename, taken_at, created_at, make, model,
+                           title, description, width, height, bytes, content_hash, source_mtime)
+        VALUES (:account, :source, :member, :filename, :taken_at, :created_at, :make, :model,
+                :title, :description, :width, :height, :bytes, :content_hash, :source_mtime)
+        ON CONFLICT(account, source, member) DO UPDATE SET
+          filename=excluded.filename, taken_at=excluded.taken_at, created_at=excluded.created_at,
+          make=excluded.make, model=excluded.model, title=excluded.title,
+          description=excluded.description, width=excluded.width, height=excluded.height,
+          bytes=excluded.bytes, content_hash=excluded.content_hash,
+          source_mtime=excluded.source_mtime, missing_at=NULL
+        """,
+        row,
+    )
+
+
+def _index_one(
+    conn: sqlite3.Connection,
+    row: dict[str, Any],
+    size: int | None,
+    mtime: int | None,
+    compute_hash: Any,
+    old_member_exists: Any,
+) -> str:
+    """Return added | updated | moved | skipped for one file."""
+    account, source, member = row["account"], row["source"], row["member"]
+    current = conn.execute(
+        "SELECT rowid, bytes, source_mtime, content_hash FROM media "
+        "WHERE account=? AND source=? AND member=?",
+        (account, source, member),
+    ).fetchone()
+    # Fast path: unchanged size and mtime, hash already known -> no read at all.
+    if (
+        current is not None
+        and current["content_hash"]
+        and size is not None
+        and current["bytes"] == size
+        and current["source_mtime"] == mtime
+    ):
+        return "skipped"
+
+    digest = compute_hash()
+    row["content_hash"] = digest
+    row["source_mtime"] = mtime
+    if current is not None:
+        _insert_or_update(conn, row)
+        return "updated"
+
+    # A hash that already exists at another path is a move when the old path is
+    # gone. Duplicate copies that both still exist are not merged (out of scope).
+    candidates = conn.execute(
+        "SELECT rowid, source, member FROM media "
+        "WHERE account=? AND content_hash=? AND missing_at IS NULL "
+        "AND NOT (source=? AND member=?)",
+        (account, digest, source, member),
+    ).fetchall()
+    for candidate in candidates:
+        if not old_member_exists(candidate["source"], candidate["member"]):
+            conn.execute(
+                """
+                UPDATE media SET source=?, member=?, filename=?, taken_at=?, created_at=?,
+                  make=?, model=?, title=?, description=?, width=?, height=?, bytes=?,
+                  content_hash=?, source_mtime=?, missing_at=NULL
+                WHERE rowid=?
+                """,
+                (
+                    source,
+                    member,
+                    row["filename"],
+                    row["taken_at"],
+                    row["created_at"],
+                    row["make"],
+                    row["model"],
+                    row["title"],
+                    row["description"],
+                    row["width"],
+                    row["height"],
+                    row["bytes"],
+                    digest,
+                    mtime,
+                    candidate["rowid"],
+                ),
+            )
+            return "moved"
+    _insert_or_update(conn, row)
+    return "added"
 
 
 def index_source(
@@ -245,29 +359,50 @@ def index_source(
     source: str | Path,
     progress: Any = None,
     commit_every: int = 500,
+    prune_missing: bool = False,
 ) -> dict[str, int]:
+    """Index one export incrementally.
+
+    Re-running an unchanged export reads no file body (size+mtime fast path).
+    A file that moved keeps its row (hash match, old path gone). With
+    `prune_missing`, rows whose file disappeared get `missing_at` set; they are
+    hidden from search but never deleted.
+    """
     src = Path(source).expanduser()
     if not src.exists():
         raise FileNotFoundError(f"ไม่พบ export: {src}")
-    stats = {"media": 0, "added": 0, "updated": 0, "with_exif": 0}
+    stats = {"media": 0, "added": 0, "updated": 0, "moved": 0, "skipped": 0, "with_exif": 0}
+    if prune_missing:
+        stats["missing"] = 0
     source_label = str(src.resolve())
+    seen: set[str] = set()
 
     if src.is_dir():
+
+        def old_member_exists(old_source: str, old_member: str) -> bool:
+            return (Path(old_source) / old_member).is_file()
+
         for path in sorted(src.rglob("*")):
             if not path.is_file() or path.suffix.lower() not in MEDIA_EXTS:
                 continue
             member = path.relative_to(src).as_posix()
+            seen.add(member)
             sidecar = Path(str(path) + ".json")
             meta = _sidecar(sidecar.read_bytes()) if sidecar.exists() else {}
             try:
-                size: int | None = path.stat().st_size
+                stat_result = path.stat()
+                size: int | None = stat_result.st_size
+                mtime: int | None = stat_result.st_mtime_ns
             except OSError:
-                size = None
+                size = mtime = None
             exif = read_exif(_head(path.open("rb")))
             row = _row(account, source_label, member, path.name, size, meta, exif)
+            status = _index_one(
+                conn, row, size, mtime, lambda p=path: _hash_file(p), old_member_exists
+            )
             stats["media"] += 1
             stats["with_exif"] += 1 if exif.get("model") else 0
-            stats["added" if _upsert(conn, row) else "updated"] += 1
+            stats[status] += 1
             if commit_every > 0 and stats["media"] % commit_every == 0:
                 conn.commit()
             if progress and stats["media"] % 500 == 0:
@@ -275,27 +410,53 @@ def index_source(
     elif zipfile.is_zipfile(src):
         with zipfile.ZipFile(src) as zf:
             names = set(zf.namelist())
+
+            def old_member_exists_zip(old_source: str, old_member: str) -> bool:
+                return old_member in names if old_source == source_label else True
+
             for member in sorted(names):
                 name = Path(member).name
                 if not name or Path(member).suffix.lower() not in MEDIA_EXTS:
                     continue
+                seen.add(member)
                 meta: dict[str, Any] = {}
                 for candidate in (member + ".json", member + ".supplemental-metadata.json"):
                     if candidate in names:
                         meta = _sidecar(zf.read(candidate))
                         break
                 info = zf.getinfo(member)
+                mtime = int(datetime(*info.date_time, tzinfo=timezone.utc).timestamp())
                 exif = read_exif(_head(zf.open(member)))
                 row = _row(account, source_label, member, name, info.file_size, meta, exif)
+                status = _index_one(
+                    conn,
+                    row,
+                    info.file_size,
+                    mtime,
+                    lambda z=zf, m=member: _hash_stream(z.open(m)),
+                    old_member_exists_zip,
+                )
                 stats["media"] += 1
                 stats["with_exif"] += 1 if exif.get("model") else 0
-                stats["added" if _upsert(conn, row) else "updated"] += 1
+                stats[status] += 1
                 if commit_every > 0 and stats["media"] % commit_every == 0:
                     conn.commit()
                 if progress and stats["media"] % 500 == 0:
                     progress(stats)
     else:
         raise ValueError("source ต้องเป็นโฟลเดอร์ที่แตก Takeout แล้ว หรือไฟล์ .zip")
+
+    if prune_missing:
+        # Mark, never delete: a file may be temporarily unmounted.
+        placeholders = "" if not seen else " AND member NOT IN (" + ",".join("?" for _ in seen) + ")"
+        params: list[Any] = [time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), account, source_label]
+        params.extend(sorted(seen))
+        cur = conn.execute(
+            "UPDATE media SET missing_at=? WHERE account=? AND source=? AND missing_at IS NULL"
+            + placeholders,
+            params,
+        )
+        stats["missing"] = cur.rowcount
     conn.commit()
     return stats
 
@@ -309,9 +470,12 @@ def search(
     date_to: str | None = None,
     limit: int = 50,
     ascending: bool = False,
+    include_missing: bool = False,
 ) -> list[dict[str, Any]]:
     where: list[str] = []
     params: list[Any] = []
+    if not include_missing and "missing_at" in _columns(conn):
+        where.append("missing_at IS NULL")
     if accounts is not None:
         aliases = list(accounts)
         if not aliases:
@@ -363,7 +527,19 @@ def stats(conn: sqlite3.Connection, accounts: Iterable[str] | None) -> dict[str,
         "ORDER BY n DESC LIMIT 15",
         params,
     ).fetchall()
-    return {"accounts": [dict(r) for r in rows], "top_cameras": [dict(r) for r in top]}
+    missing = 0
+    if "missing_at" in _columns(conn):
+        missing = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM media" + (clause + " AND" if clause else " WHERE") + " missing_at IS NOT NULL",
+                params,
+            ).fetchone()[0]
+        )
+    return {
+        "accounts": [dict(r) for r in rows],
+        "top_cameras": [dict(r) for r in top],
+        "missing": missing,
+    }
 
 
 def forget(conn: sqlite3.Connection, account: str, vacuum: bool = False) -> int:
