@@ -37,7 +37,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterable
 
-from . import mailindex, photos
+from . import drive, mailindex, photos
 
 try:  # POSIX only; registry locking degrades to no-op elsewhere
     import fcntl
@@ -53,8 +53,18 @@ DEFAULT_CLIENT = CONFIG_DIR / "client_secret.json"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_API = "https://gmail.googleapis.com/gmail/v1/users/me"
+DRIVE_API = "https://www.googleapis.com/drive/v3"
 SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 SCOPES = [SCOPE]
+
+# What each opt-in source asks for. `--source gmail` stays exactly as before:
+# an existing account is never widened by a plain re-login.
+SOURCE_SCOPES = {
+    "gmail": [SCOPE],
+    "drive": [SCOPE, DRIVE_SCOPE],
+}
+ALLOWED_SCOPES = sorted({scope for scopes in SOURCE_SCOPES.values() for scope in scopes})
 
 IMAP_HOST = "imap.gmail.com"
 IMAP_PORT = 993
@@ -333,12 +343,12 @@ def _pkce() -> tuple[str, str]:
     return verifier, challenge
 
 
-def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challenge: str) -> str:
+def build_auth_url(client: dict[str, str], redirect_uri: str, state: str, challenge: str, scopes: list[str] | None = None) -> str:
     params = {
         "client_id": client["client_id"],
         "redirect_uri": redirect_uri,
         "response_type": "code",
-        "scope": " ".join(SCOPES),
+        "scope": " ".join(scopes or SCOPES),
         "code_challenge": challenge,
         "code_challenge_method": "S256",
         "state": state,
@@ -355,10 +365,13 @@ def granted_scopes(tok: dict[str, Any]) -> list[str]:
 
 
 def check_readonly_scope(tok: dict[str, Any]) -> list[str]:
-    """Require every granted scope to be one this tool requested.
+    """Require every granted scope to be one this tool may request.
 
-    A token with no recorded scope fails closed: a legacy token may hold a
-    broader grant and there is no way to prove otherwise from the file.
+    The allow-list is the union over the opt-in sources (`gmail`,
+    `drive`), so a Drive login can hold both scopes while a Gmail-only
+    account keeps exactly one. A token with no recorded scope fails closed:
+    a legacy token may hold a broader grant and there is no way to prove
+    otherwise from the file.
     """
     granted = granted_scopes(tok)
     if not granted:
@@ -366,14 +379,32 @@ def check_readonly_scope(tok: dict[str, Any]) -> list[str]:
             "token ไม่มีข้อมูล scope จึงยืนยัน read-only ไม่ได้ — "
             "login ใหม่: auth login --account <alias>"
         )
-    extra = [scope for scope in granted if scope not in SCOPES]
+    extra = [scope for scope in granted if scope not in ALLOWED_SCOPES]
     if extra:
         raise CliError(
             "token ได้สิทธิ์เกิน read-only: "
             + ", ".join(extra)
-            + " — เพิกถอนสิทธิ์ที่ Google แล้ว login ใหม่ (ต้องมีแค่ gmail.readonly)"
+            + " — เพิกถอนสิทธิ์ที่ Google แล้ว login ใหม่ (ต้องมีแค่ gmail.readonly / drive.readonly)"
         )
     return granted
+
+
+def token_sources(tok: dict[str, Any]) -> list[str]:
+    """Which opt-in sources this token can serve."""
+    granted = set(granted_scopes(tok))
+    return [name for name, scopes in SOURCE_SCOPES.items() if set(scopes).issubset(granted)]
+
+
+def require_source(alias: str, source: str) -> None:
+    """Fail with a remedy when an account was logged in without `source`."""
+    tok = load_token(alias)
+    granted = set(granted_scopes(tok))
+    missing = [scope for scope in SOURCE_SCOPES[source] if scope not in granted]
+    if missing:
+        raise CliError(
+            f"บัญชี '{alias}' ยังไม่ได้ให้สิทธิ์ {source} — "
+            f"รัน: auth login --account {alias} --source {source}"
+        )
 
 
 def _post_token(data: dict[str, str]) -> dict[str, Any]:
@@ -515,6 +546,185 @@ def gmail_request(alias: str, path: str, params: dict[str, Any] | None = None, r
                 continue
             raise CliError(f"เชื่อมต่อ Gmail ไม่ได้: {exc.reason}") from None
     raise CliError(f"เรียก Gmail ไม่สำเร็จหลังลองซ้ำ: {last}")
+
+
+# --------------------------------------------------------------------------
+# Google Drive (read-only)
+
+
+def _drive_error(exc: urllib.error.HTTPError) -> CliError:
+    detail = ""
+    reason = ""
+    try:
+        payload = json.loads(exc.read().decode())
+        err = payload.get("error", {})
+        detail = err.get("message", "")
+        errors = err.get("errors") or []
+        if errors:
+            reason = errors[0].get("reason", "")
+    except Exception:
+        pass
+    if exc.code == 401:
+        return CliError("Google ตอบ 401: token ใช้ไม่ได้ — login ใหม่")
+    if exc.code == 403 and reason in {"accessNotConfigured", "SERVICE_DISABLED"}:
+        return CliError("Drive API ยังไม่เปิดในโปรเจกต์ — เปิดที่ APIs & Services > Library")
+    if exc.code == 403 and reason in {"insufficientPermissions", "insufficientFilePermissions"}:
+        return CliError(
+            "token ไม่มีสิทธิ์ drive.readonly — "
+            "login ใหม่ด้วย: auth login --account <alias> --source drive"
+        )
+    if exc.code == 403:
+        return CliError(f"Google ตอบ 403: {detail or 'ไม่มีสิทธิ์ (ตรวจ scope/Test users)'}")
+    if exc.code == 404:
+        return CliError("ไม่พบไฟล์นี้ในบัญชีที่เลือก")
+    if exc.code == 429:
+        return CliError("ชน quota ชั่วคราว (429) — ลองใหม่ภายหลัง")
+    if exc.code >= 500:
+        return CliError(f"Google ผิดพลาดชั่วคราว ({exc.code}) — ลองใหม่")
+    return CliError(f"Drive API error {exc.code}: {detail or 'unknown'}")
+
+
+def _drive_open(alias: str, path: str, params: dict[str, Any] | None, client: dict[str, str], retries: int, raw: bool) -> Any:
+    url = f"{DRIVE_API}{path}"
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    last: Exception | None = None
+    for attempt in range(retries + 1):
+        token = access_token_for(alias, client)
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {token}", "Accept": "*/*" if raw else "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return resp.read() if raw else json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and attempt == 0:
+                tok = load_token(alias)
+                if tok.get("refresh_token"):
+                    tok["expiry"] = 0
+                    refreshed = refresh_access_token(client, tok)
+                    check_readonly_scope(refreshed)
+                    save_token(alias, refreshed)
+                    continue
+            if exc.code == 429 and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                last = exc
+                continue
+            raise _drive_error(exc) from None
+        except urllib.error.URLError as exc:
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                last = exc
+                continue
+            raise CliError(f"เชื่อมต่อ Drive ไม่ได้: {exc.reason}") from None
+    raise CliError(f"เรียก Drive ไม่สำเร็จหลังลองซ้ำ: {last}")
+
+
+def drive_request(alias: str, path: str, params: dict[str, Any] | None = None, retries: int = 2) -> dict[str, Any]:
+    """GET a Drive JSON resource. Read-only by construction: no method but GET."""
+    return _drive_open(alias, path, params, load_client(None), retries, raw=False)
+
+
+def drive_download(alias: str, path: str, params: dict[str, Any] | None = None) -> bytes:
+    """GET file bytes (or an export). Read-only by construction."""
+    return _drive_open(alias, path, params, load_client(None), 2, raw=True)
+
+
+DRIVE_FIELDS = "files(id,name,mimeType,size,owners(emailAddress),modifiedTime,parents,webViewLink),nextPageToken"
+
+
+def _drive_time(value: str | None, end: bool = False) -> str:
+    if not value:
+        return ""
+    raw = value.strip()
+    if len(raw) == 10:  # YYYY-MM-DD
+        return raw + ("T23:59:59" if end else "T00:00:00")
+    return raw
+
+
+def _drive_quote(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def build_drive_query(
+    name: str | None = None,
+    mime: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+) -> str:
+    """Translate CLI filters into a Drive `files.list` q string.
+
+    The API only supports `name contains`, so a glob is narrowed by its literal
+    stem here and matched exactly with fnmatch after the response.
+    """
+    parts = ["trashed = false"]
+    if name:
+        stem = name.replace("*", "").replace("?", "").replace("[", "").strip()
+        stem = stem.rsplit("/", 1)[-1]
+        if stem:
+            parts.append(f"name contains '{_drive_quote(stem)}'")
+    if mime and not any(ch in mime for ch in "*?["):
+        parts.append(f"mimeType = '{_drive_quote(mime)}'")
+    since_bound = _drive_time(since)
+    if since_bound:
+        parts.append(f"modifiedTime >= '{_drive_quote(since_bound)}'")
+    until_bound = _drive_time(until, end=True)
+    if until_bound:
+        parts.append(f"modifiedTime <= '{_drive_quote(until_bound)}'")
+    return " and ".join(parts)
+
+
+def drive_matches(row: dict[str, Any], name: str | None, mime: str | None) -> bool:
+    if not drive.matches(str(row.get("name") or ""), name):
+        return False
+    if mime and any(ch in mime for ch in "*?["):
+        return drive.matches(str(row.get("mime") or ""), mime)
+    if mime:
+        return str(row.get("mime") or "") == mime
+    return True
+
+
+def drive_list(
+    alias: str,
+    name: str | None,
+    mime: str | None,
+    since: str | None,
+    until: str | None,
+    limit: int,
+    max_pages: int = 10,
+) -> list[dict[str, Any]]:
+    """Page through `files.list` until enough matches or the API is exhausted."""
+    query = build_drive_query(name, mime, since, until)
+    out: list[dict[str, Any]] = []
+    page_token: str | None = None
+    page = 0
+    while len(out) < limit and page < max_pages:
+        data = drive_request(
+            alias,
+            "/files",
+            {
+                "q": query,
+                "fields": DRIVE_FIELDS,
+                "pageSize": min(1000, max(100, limit)),
+                "orderBy": "modifiedTime desc",
+                "pageToken": page_token,
+            },
+        )
+        for item in data.get("files") or []:
+            row = drive.row_from_api(alias, item)
+            if not drive_matches(row, name, mime):
+                continue
+            out.append(row)
+            if len(out) >= limit:
+                break
+        page_token = data.get("nextPageToken") or None
+        page += 1
+        if not page_token:
+            break
+    return out
+
+
 
 
 def _headers(payload: dict[str, Any]) -> dict[str, str]:
@@ -1041,16 +1251,28 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
     alias = _check_alias(args.account)
     if alias == "all":
         raise CliError("--account all ใช้กับการอ่านเท่านั้น; login ต้องระบุ alias")
+    source = getattr(args, "source", "gmail") or "gmail"
+    scopes = SOURCE_SCOPES[source]
     client = load_client(args.client_secret)
     verifier, challenge = _pkce()
     state = secrets.token_urlsafe(24)
 
     if args.no_wait:
         redirect_uri = f"http://127.0.0.1:{args.port}/"
-        url = build_auth_url(client, redirect_uri, state, challenge)
+        url = build_auth_url(client, redirect_uri, state, challenge, scopes)
         _atomic_write(
             PENDING_DIR / f"{alias}.json",
-            json.dumps({"state": state, "verifier": verifier, "redirect_uri": redirect_uri, "created": time.time()}) + "\n",
+            json.dumps(
+                {
+                    "state": state,
+                    "verifier": verifier,
+                    "redirect_uri": redirect_uri,
+                    "scopes": scopes,
+                    "source": source,
+                    "created": time.time(),
+                }
+            )
+            + "\n",
             0o600,
         )
         print(
@@ -1069,7 +1291,7 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
         probe.bind(("127.0.0.1", args.port))
     port = probe.getsockname()[1]
     redirect_uri = f"http://127.0.0.1:{port}/"
-    url = build_auth_url(client, redirect_uri, state, challenge)
+    url = build_auth_url(client, redirect_uri, state, challenge, scopes)
     result: dict[str, str] = {}
 
     class Handler(BaseHTTPRequestHandler):
@@ -1115,10 +1337,11 @@ def cmd_auth_login(args: argparse.Namespace) -> int:
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, sources=token_sources(tok), auth="oauth-desktop")
     if args.expect_email and email and email.lower() != args.expect_email.lower():
         print(f"คำเตือน: alias '{alias}' ผูกกับ {email} ไม่ตรงกับ --expect-email", file=sys.stderr)
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    print(f"แหล่งข้อมูลที่ใช้ได้: {', '.join(token_sources(tok))}")
     print("เพิ่มบัญชีถัดไปได้ทันที: google-multi auth login --account <alias> (ใช้ OAuth client ตัวเดิม)")
     return 0
 
@@ -1146,12 +1369,13 @@ def cmd_auth_complete(args: argparse.Namespace) -> int:
     email = _safe_identity(alias)
     tok["email"] = email
     save_token(alias, tok)
-    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, auth="oauth-desktop")
+    register_account(alias, PROVIDER_OAUTH, email, scopes=granted, sources=token_sources(tok), auth="oauth-desktop")
     try:
         pending_path.unlink()
     except OSError:
         pass
     print(f"เชื่อมต่อแล้ว: {alias} ({email or 'ไม่ทราบอีเมล'}) — token ที่ {token_path(alias)}")
+    print(f"แหล่งข้อมูลที่ใช้ได้: {', '.join(token_sources(tok))}")
     print("เพิ่มบัญชีถัดไปได้ทันที: google-multi auth login --account <alias> (ใช้ OAuth client ตัวเดิม)")
     return 0
 
@@ -1443,6 +1667,104 @@ def cmd_gmail_thread(args: argparse.Namespace) -> int:
 
 
 # --------------------------------------------------------------------------
+# Google Drive commands
+
+
+def _human_size(value: Any) -> str:
+    try:
+        size = int(value or 0)
+    except (TypeError, ValueError):
+        return "?"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"
+
+
+def cmd_drive_search(args: argparse.Namespace) -> int:
+    aliases = resolve_accounts(args.account)
+    limit = max(1, min(int(args.max), 500))
+    if args.local:
+        conn = drive.connect(args.db, create=False)
+        try:
+            rows = drive.search(
+                conn,
+                None if args.account == "all" else aliases,
+                args.name,
+                args.mime,
+                args.since,
+                args.until,
+                limit,
+            )
+        finally:
+            conn.close()
+    else:
+        rows: list[dict[str, Any]] = []
+        for alias in aliases:
+            _require_configured(alias)
+            require_source(alias, "drive")
+            rows.extend(drive_list(alias, args.name, args.mime, args.since, args.until, limit))
+        rows.sort(key=lambda r: r.get("modified", ""), reverse=True)
+        rows = rows[:limit]
+    if args.json:
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+        return 0
+    if not rows:
+        print("ไม่พบไฟล์ตามเงื่อนไข")
+        return 0
+    for r in rows:
+        print(f"[{r['account']}] {r.get('modified', '')[:10]}  {r.get('name') or '(no name)'}")
+        print(f"    mime: {r.get('mime', '')}  size: {_human_size(r.get('size'))}")
+        print(f"    id: {r.get('id', '')}")
+    return 0
+
+
+def cmd_drive_index(args: argparse.Namespace) -> int:
+    aliases = resolve_accounts(args.account)
+    limit = max(1, min(int(args.max), 5000))
+    conn = drive.connect(args.db)
+    written = 0
+    try:
+        for alias in aliases:
+            _require_configured(alias)
+            require_source(alias, "drive")
+            rows = drive_list(alias, args.name, args.mime, args.since, args.until, limit, max_pages=50)
+            written += drive.upsert(conn, alias, rows)
+            print(f"[{alias}] เพิ่ม/อัปเดต {len(rows)} ไฟล์")
+    finally:
+        conn.close()
+    print(f"index แล้ว {written} แถว — {args.db or drive.default_db()}")
+    return 0
+
+
+def cmd_drive_get(args: argparse.Namespace) -> int:
+    alias = _check_alias(args.account)
+    if alias == "all":
+        raise CliError("drive get ต้องระบุ alias เดียว (ไฟล์ id ไม่ซ้ำข้ามบัญชี)")
+    _require_configured(alias)
+    require_source(alias, "drive")
+    dest = Path(args.export_to).expanduser()
+    if dest.exists() and not args.force:
+        raise CliError(f"ไฟล์ปลายทางมีอยู่แล้ว: {dest} (ใช้ --force เพื่อเขียนทับ)")
+    meta = drive_request(alias, f"/files/{urllib.parse.quote(args.id)}", {"fields": "id,name,mimeType,size"})
+    mime = str(meta.get("mimeType") or "")
+    if mime.startswith("application/vnd.google-apps."):
+        export_mime = args.export_mime or (
+            "text/csv" if "spreadsheet" in mime else "text/plain" if "document" in mime else "application/pdf"
+        )
+        payload = drive_download(alias, f"/files/{urllib.parse.quote(args.id)}/export", {"mimeType": export_mime})
+    else:
+        payload = drive_download(alias, f"/files/{urllib.parse.quote(args.id)}", {"alt": "media"})
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(payload)
+    print(f"บันทึกแล้ว: {dest} ({len(payload)} ไบต์) จาก {alias} — {meta.get('name', args.id)}")
+    return 0
+
+
+# --------------------------------------------------------------------------
 # local mail index
 
 
@@ -1655,6 +1977,12 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--no-wait", action="store_true", help="พิมพ์ URL แล้วรอ complete แยก")
     login.add_argument("--open", action="store_true", help="เปิดเบราว์เซอร์อัตโนมัติ")
     login.add_argument("--expect-email", help="เตือนถ้าบัญชีที่ login ไม่ตรง")
+    login.add_argument(
+        "--source",
+        choices=sorted(SOURCE_SCOPES),
+        default="gmail",
+        help="แหล่งที่ต้องการ: gmail (เดิม) หรือ drive (gmail + drive.readonly)",
+    )
     login.set_defaults(func=cmd_auth_login)
 
     app_pw = asub.add_parser("app-password", help="เชื่อมบัญชีด้วย Gmail App password (IMAP อ่านอย่างเดียว)")
@@ -1694,6 +2022,39 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p.add_argument("--json", action="store_true", help="ผลเป็น JSON")
     doctor_p.add_argument("--check", action="store_true", help="ยิงตรวจ Gmail แบบ read-only ด้วย (ปกติเป็น offline)")
     doctor_p.set_defaults(func=cmd_doctor)
+
+    drv = sub.add_parser("drive", help="อ่าน Google Drive (read-only): ค้น metadata และดาวน์โหลดที่ระบุ")
+    dsub = drv.add_subparsers(dest="drive_cmd", required=True)
+
+    dsearch = dsub.add_parser("search", help="ค้นไฟล์จาก Drive หรือ index ในเครื่อง")
+    dsearch.add_argument("--account", required=True)
+    dsearch.add_argument("--name", help="glob ของชื่อไฟล์ เช่น *.pdf")
+    dsearch.add_argument("--mime", help="mime type หรือ glob เช่น application/pdf")
+    dsearch.add_argument("--from", dest="since", help="วันที่แก้ไขตั้งแต่ (YYYY-MM-DD)")
+    dsearch.add_argument("--to", dest="until", help="วันที่แก้ไขถึง (YYYY-MM-DD)")
+    dsearch.add_argument("--max", type=int, default=50)
+    dsearch.add_argument("--local", action="store_true", help="ค้นจาก index ในเครื่องแทนการยิง remote")
+    dsearch.add_argument("--db", help="path ของ drive.sqlite")
+    dsearch.add_argument("--json", action="store_true")
+    dsearch.set_defaults(func=cmd_drive_search)
+
+    dindex = dsub.add_parser("index", help="เก็บ metadata ของไฟล์ลง SQLite (incremental, idempotent)")
+    dindex.add_argument("--account", required=True)
+    dindex.add_argument("--name")
+    dindex.add_argument("--mime")
+    dindex.add_argument("--from", dest="since")
+    dindex.add_argument("--to", dest="until")
+    dindex.add_argument("--max", type=int, default=500)
+    dindex.add_argument("--db", help="path ของ drive.sqlite")
+    dindex.set_defaults(func=cmd_drive_index)
+
+    dget = dsub.add_parser("get", help="ดาวน์โหลดไฟล์เดียว (ต้องระบุปลายทางชัดเจน)")
+    dget.add_argument("--account", required=True)
+    dget.add_argument("--id", required=True)
+    dget.add_argument("--export-to", required=True, dest="export_to", help="path ปลายทาง")
+    dget.add_argument("--export-mime", dest="export_mime", help="mime สำหรับ Google Docs export")
+    dget.add_argument("--force", action="store_true", help="เขียนทับถ้ามีไฟล์ปลายทางอยู่แล้ว")
+    dget.set_defaults(func=cmd_drive_get)
 
     gmail = sub.add_parser("gmail", help="อ่าน Gmail (read-only)")
     gsub = gmail.add_subparsers(dest="gmail_cmd", required=True)

@@ -6,8 +6,9 @@
 > [![pipeline status](https://gitlab.com/oatricedev/ricebox/badges/main/pipeline.svg)](https://gitlab.com/oatricedev/ricebox/-/commits/main)
 
 A personal, read-first Google bot for a headless host: one CLI that reads
-**Gmail** and searches a **Google Photos** library across any number of Google
-accounts you own, with per-account isolation and no secrets in the repo.
+**Gmail**, searches a **Google Photos** library, and finds **Drive** documents
+across any number of Google accounts you own, with per-account isolation and no
+secrets in the repo.
 
 ```
 alias oatrice-dev  ──┐
@@ -26,10 +27,12 @@ Every result row carries the alias that produced it, so an agent can answer
 | Accounts | alias registry (`accounts.json`) | One file per account, independent login/logout, `--account all` |
 | Gmail | OAuth `gmail.readonly` (recommended) **or** IMAP + app password (fallback) | One OAuth client serves every account; IMAP remains for one-off bootstrap |
 | Photos | local Takeout index (SQLite) | Google removed full-library read from the Photos API in March 2025; a local index is the only way to search all history |
+| Drive | OAuth `drive.readonly` + metadata index | `files.list` is cheap and metadata-only; files are downloaded one at a time, on request |
 
 The tool never writes to Google. The IMAP path opens mailboxes with `EXAMINE`
 (read-only select) and issues only `UID SEARCH` / `UID FETCH`; the OAuth path
-requests one scope, `https://www.googleapis.com/auth/gmail.readonly`.
+requests only `gmail.readonly`, plus `drive.readonly` for accounts that opt in
+with `--source drive`.
 
 ## Install
 
@@ -237,6 +240,33 @@ Existing `photos.sqlite` files from before this change are migrated on the next
 `photos index`: the three new columns are added and rows are backfilled with a
 hash as they are visited, with no data loss.
 
+## Search Drive (read-only)
+
+Drive holds the PDF invoices that never arrived by mail. The adapter only reads
+metadata (`files.list`) and, on an explicit request, downloads one file.
+
+```bash
+# Add the Drive scope to one account. Existing Gmail-only accounts are never
+# widened: this is an opt-in re-consent for that alias only.
+"$BIN" auth login --account oatrice-dev --source drive
+
+# Live search across accounts (name glob, MIME, modification date)
+"$BIN" drive search --account all --name '*.pdf' --from 2026-01-01 --to 2026-12-31
+
+# Cache metadata once, then search offline
+"$BIN" drive index  --account oatrice-dev --name '*.pdf' --max 2000
+"$BIN" drive search --account all --name 'invoice*' --local
+
+# Download one file to an explicit path (600); refuses to overwrite
+"$BIN" drive get --account oatrice-dev --id 1AbC... --export-to ~/tmp/invoice.pdf
+```
+
+The consent delta is exactly one scope, `drive.readonly`; `auth login` requests
+Gmail plus Drive only when `--source drive` is passed. Search results always
+carry the account alias. Rows live in `drive.sqlite` and are upserted on
+`(account, id)`, so re-indexing updates renamed or moved files without
+duplicating them. No upload, edit, share, or delete call exists in the code.
+
 ## Add another source (email provider or data type)
 
 The account registry stores a `provider` per alias, and email commands dispatch
@@ -285,6 +315,7 @@ password, หรือ client secret — แสดงแค่ path
 | `~/.config/google-multi-agent/*.password` | app passwords | 600 |
 | `~/.config/google-multi-agent/client_secret.json` | OAuth client | 600 |
 | `~/.local/share/google-multi-agent/photos.sqlite` | photo index | user |
+| `~/.local/share/google-multi-agent/drive.sqlite` | Drive file metadata index | user |
 
 Override with `GOOGLE_MULTI_CONFIG` / `GOOGLE_MULTI_DATA` — useful when the config
 lives on an encrypted volume that survives the host.

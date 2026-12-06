@@ -30,6 +30,7 @@ managing the Google account, or acting as an OAuth broker for other users.
   <alias>.password       # gmail-imap: app password (its own 600 file)
 ~/.local/share/google-multi-agent/
   photos.sqlite          # index keyed by (account, source, member)
+  drive.sqlite           # Drive metadata keyed by (account, id)
 ```
 
 `alias` is a stable label (`oatrice-dev`, `anirut-311`, `main`). Every alias has
@@ -90,6 +91,28 @@ idempotently and two accounts can hold files with identical names.
 EXIF is parsed with a small bounds-checked reader (JPEG APP1): Make, Model,
 DateTimeOriginal, pixel size. HEIC/video files are indexed by sidecar time and
 size, without camera metadata.
+
+## Drive
+
+Invoices that were never emailed live as PDFs in Drive, so Drive is metadata
+first, bytes second:
+
+- **Scope.** `drive.readonly` only, requested as an opt-in delta by
+  `auth login --source drive`. A plain `auth login` keeps the single
+  `gmail.readonly` scope, so no existing account is widened by accident.
+  `check_readonly_scope` checks against the union of source scopes, and
+  `require_source` fails with the exact re-login command when an account lacks
+  Drive.
+- **Search.** `files.list` with `q` built from `trashed = false`, a literal
+  `name contains` stem, exact `mimeType`, and `modifiedTime` bounds. Globs are
+  matched client-side because the API has no glob operator. Pages are followed
+  with `nextPageToken`, capped so one query cannot walk an entire Drive.
+- **Index.** `drive.sqlite` keyed on `(account, id)`; upsert updates name,
+  parent and link, so re-indexing is idempotent and moved files do not duplicate.
+- **Download.** `drive get` is the only byte path: `files.get?alt=media`, or
+  `files.export` for Google-native docs, written to a caller-chosen path with
+  mode 600 and refused if the file exists unless `--force`.
+- **No write endpoints.** Nothing in the module builds a non-GET request.
 
 ## Failure modes
 

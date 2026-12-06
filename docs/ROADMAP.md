@@ -57,8 +57,9 @@ Goal: let MCP clients use the same backend, and cover the next personal source.
 
 - [#6](https://gitlab.com/oatricedev/ricebox/-/work_items/6) Read-only
   `ricebox mcp` stdio server.
-- [#7](https://gitlab.com/oatricedev/ricebox/-/work_items/7) Read-only Google
-  Drive adapter.
+- [x] [#7](https://gitlab.com/oatricedev/ricebox/-/work_items/7) Read-only Google
+  Drive adapter: `drive search|index|get`, `drive.sqlite`, opt-in
+  `auth login --source drive`.
 
 Exit criteria:
 

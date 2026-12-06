@@ -5,9 +5,10 @@ directory as sensitive.
 
 ## Rules enforced by the code
 
-- **One Gmail scope on the OAuth path:** `https://www.googleapis.com/auth/gmail.readonly`.
-  The auth URL is built from `SCOPES`, which holds only this value; a unit test
-  asserts no write scope appears.
+- **Read-only scopes only:** `https://www.googleapis.com/auth/gmail.readonly` for
+  every account, plus `https://www.googleapis.com/auth/drive.readonly` only for
+  accounts that opt in with `auth login --source drive`. The auth URL is built
+  from `SOURCE_SCOPES`; a unit test asserts no write scope appears.
 - **Read-only IMAP:** mailboxes are opened with `EXAMINE` (`readonly=True`) and
   only `UID SEARCH` / `UID FETCH` are issued. No `STORE`, `COPY`, `EXPUNGE`, or
   `APPEND` exists in the code.
@@ -26,8 +27,9 @@ directory as sensitive.
 - **Registry is never silently reset:** a corrupt `accounts.json` is an error, not
   an empty registry; every write keeps `accounts.json.bak` and top-level metadata.
 - **Granted scope must stay read-only:** the token response is checked against
-  `{gmail.readonly}`, `include_granted_scopes` is not sent, and the registry stores
-  the scope actually granted.
+  the union of opt-in source scopes (`gmail.readonly`, `drive.readonly`),
+  `include_granted_scopes` is not sent, and the registry stores the scope
+  actually granted.
 - **Index files are private:** `mail.sqlite`/`photos.sqlite` are `600` inside a
   `700` directory, with `journal_mode=WAL` and `busy_timeout=5000`; sync commits in
   batches so a reader is not blocked for the whole run.
@@ -48,6 +50,7 @@ directory as sensitive.
 | Credential | Scope at Google | Revocation |
 | --- | --- | --- |
 | OAuth refresh token (`gmail.readonly`) | read-only Gmail | My Account → Security → Third-party apps |
+| OAuth refresh token (`drive.readonly`, opt-in) | read-only Drive metadata and downloads | My Account → Security → Third-party apps |
 | Gmail app password | full IMAP/SMTP access, not scoped | myaccount.google.com/apppasswords |
 | Photos Takeout export | n/a (local files) | delete the files |
 
