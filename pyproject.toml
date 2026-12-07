@@ -7,7 +7,6 @@ name = "google-multi"
 version = "0.6.0"
 description = "Personal multi-account read-only Gmail, Google Photos, and Drive CLI for a headless host"
 requires-python = ">=3.10"
-license = { text = "Private" }
 dependencies = []
 
 [project.optional-dependencies]

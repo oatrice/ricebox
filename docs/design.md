@@ -33,7 +33,7 @@ managing the Google account, or acting as an OAuth broker for other users.
   drive.sqlite           # Drive metadata keyed by (account, id)
 ```
 
-`alias` is a stable label (`oatrice-dev`, `anirut-311`, `main`). Every alias has
+`alias` is a stable label (`personal`, `work`, `main`). Every alias has
 exactly one `provider`; `--account all` reads the registry, so a new account
 appears everywhere as soon as it is registered. Tokens and passwords are never
 copied into the registry — only the provider, email and credential path.

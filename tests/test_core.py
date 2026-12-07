@@ -15,12 +15,12 @@ def b64(text: str) -> str:
 
 class HelperTests(unittest.TestCase):
     def test_alias_rules(self):
-        self.assertEqual(cli._check_alias("oatrice-dev"), "oatrice-dev")
-        self.assertEqual(cli._check_alias("anirut-311"), "anirut-311")
+        self.assertEqual(cli._check_alias("personal"), "personal")
+        self.assertEqual(cli._check_alias("work"), "work")
         with self.assertRaises(cli.CliError):
             cli._check_alias("../evil")
         with self.assertRaises(cli.CliError):
-            cli._check_alias("Oatrice")
+            cli._check_alias("Demo")
 
     def test_pkce_is_s256(self):
         verifier, challenge = cli._pkce()
@@ -102,8 +102,8 @@ class HelperTests(unittest.TestCase):
         h = cli._headers(payload)
         self.assertEqual(h["From"], "shop@example.com")
         self.assertNotIn("X-Ignored", h)
-        row = cli._summary("oatrice-dev", {"id": "1", "threadId": "t", "internalDate": "1700000000000", "payload": payload})
-        self.assertEqual(row["account"], "oatrice-dev")
+        row = cli._summary("personal", {"id": "1", "threadId": "t", "internalDate": "1700000000000", "payload": payload})
+        self.assertEqual(row["account"], "personal")
         self.assertEqual(row["subject"], "Canon EOS RP")
         self.assertTrue(row["date"].startswith("2023-11-14"))
 
@@ -210,10 +210,10 @@ class ImapTests(unittest.TestCase):
                 PENDING_DIR=root / "pending",
                 ACCOUNTS_FILE=root / "accounts.json",
             ):
-                cli.save_registry({"oatrice-dev": {"transport": "imap", "email": "a@b.c", "passwordFile": "/tmp/x"}})
-                self.assertEqual(cli.account_transport("oatrice-dev"), "imap")
+                cli.save_registry({"personal": {"transport": "imap", "email": "a@b.c", "passwordFile": "/tmp/x"}})
+                self.assertEqual(cli.account_transport("personal"), "imap")
                 self.assertEqual(cli.account_transport("missing"), "oauth")
-                self.assertEqual(cli.configured_aliases(), ["oatrice-dev"])
+                self.assertEqual(cli.configured_aliases(), ["personal"])
 
 
 class RegistryTests(unittest.TestCase):
@@ -501,14 +501,14 @@ class PhotoIndexTests(unittest.TestCase):
             )
             conn = self._conn(root)
             try:
-                stats = cli.photos.index_source(conn, "oatrice-dev", root / "Google Photos")
+                stats = cli.photos.index_source(conn, "personal", root / "Google Photos")
                 self.assertEqual(stats["media"], 1)
                 self.assertEqual(stats["with_exif"], 1)
-                rows = cli.photos.search(conn, ["oatrice-dev"], camera="EOS RP")
+                rows = cli.photos.search(conn, ["personal"], camera="EOS RP")
                 self.assertEqual(len(rows), 1)
                 self.assertEqual(rows[0]["model"], "Canon EOS RP")
                 self.assertEqual(rows[0]["taken_at"][:10], "2019-05-04")
-                summary = cli.photos.stats(conn, ["oatrice-dev"])
+                summary = cli.photos.stats(conn, ["personal"])
                 self.assertEqual(summary["accounts"][0]["n"], 1)
                 self.assertEqual(summary["top_cameras"][0]["model"], "Canon EOS RP")
             finally:
@@ -529,10 +529,10 @@ class PhotoIndexTests(unittest.TestCase):
                 )
             conn = self._conn(root)
             try:
-                stats = cli.photos.index_source(conn, "anirut-311", archive)
+                stats = cli.photos.index_source(conn, "work", archive)
                 self.assertEqual(stats["media"], 1)
-                self.assertEqual(cli.photos.search(conn, ["anirut-311"], date_from="2020-10-01"), [])
-                hit = cli.photos.search(conn, ["anirut-311"], date_from="2020-09-01", date_to="2020-09-30")
+                self.assertEqual(cli.photos.search(conn, ["work"], date_from="2020-10-01"), [])
+                hit = cli.photos.search(conn, ["work"], date_from="2020-09-01", date_to="2020-09-30")
                 self.assertEqual(len(hit), 1)
                 self.assertTrue(hit[0]["member"].endswith("IMG_2.JPG"))
             finally:

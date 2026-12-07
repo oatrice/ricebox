@@ -3,7 +3,7 @@
 > Project name: **ricebox**. The CLI binary and Python package are still
 > `google-multi`; renaming them is a separate change.
 > Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md).
-> [![pipeline status](https://gitlab.com/oatricedev/ricebox/badges/main/pipeline.svg)](https://gitlab.com/oatricedev/ricebox/-/commits/main)
+> [![tests](https://github.com/oatrice/ricebox/actions/workflows/test.yml/badge.svg)](https://github.com/oatrice/ricebox/actions/workflows/test.yml)
 
 A personal, read-first Google bot for a headless host: one CLI that reads
 **Gmail**, searches a **Google Photos** library, and finds **Drive** documents
@@ -11,9 +11,9 @@ across any number of Google accounts you own, with per-account isolation and no
 secrets in the repo.
 
 ```
-alias oatrice-dev  ──┐
-alias anirut-311   ──┼──> google-multi gmail search --account all --query 'Canon OR "EOS RP"'
-alias main         ──┘    google-multi photos search --account all --camera "EOS RP"
+alias personal  ──┐
+alias work      ──┼──> google-multi gmail search --account all --query 'Canon OR "EOS RP"'
+alias main      ──┘    google-multi photos search --account all --camera "EOS RP"
 ```
 
 Every result row carries the alias that produced it, so an agent can answer
@@ -81,7 +81,7 @@ app” screen (Advanced → Go to app).
 ```bash
 BIN=./bin/google-multi
 
-"$BIN" auth login --account anirut-311 --expect-email anirut.311@gmail.com
+"$BIN" auth login --account work --expect-email work@example.com
 "$BIN" auth login --no-wait --account main       # phone-friendly: prints a URL
 "$BIN" auth complete --account main --url '<URL from the address bar>'
 ```
@@ -107,11 +107,11 @@ scoped by Google and can also send mail, even though this tool only reads.
 2. Store it with mode 600 outside the repo and register:
 
 ```bash
-install -m 600 /dev/null ~/.config/google-multi-agent/oatrice-dev.password
+install -m 600 /dev/null ~/.config/google-multi-agent/personal.password
 # put the 16 characters in that file, then:
 ./bin/google-multi auth app-password \
-  --account oatrice-dev --email Oatrice.dev@gmail.com \
-  --password-file ~/.config/google-multi-agent/oatrice-dev.password
+  --account personal --email personal@example.com \
+  --password-file ~/.config/google-multi-agent/personal.password
 ```
 
 ## Read mail
@@ -121,9 +121,9 @@ BIN=./bin/google-multi
 
 "$BIN" auth status
 "$BIN" gmail search --account all --query 'Canon OR "EOS RP"' --max 20
-"$BIN" gmail search --account anirut-311 --query 'has:attachment filename:pdf' --json
-"$BIN" gmail get    --account oatrice-dev --id <message-id>
-"$BIN" gmail thread --account oatrice-dev --id <thread-id> --json
+"$BIN" gmail search --account work --query 'has:attachment filename:pdf' --json
+"$BIN" gmail get    --account personal --id <message-id>
+"$BIN" gmail thread --account personal --id <thread-id> --json
 ```
 
 Gmail search syntax works on both transports (`from:`, `subject:`, `after:`,
@@ -139,7 +139,7 @@ id.
 ```bash
 # Cache what matches a query (run once per range you care about)
 "$BIN" index sync --account all --query 'after:2020/01/01' --limit 500
-"$BIN" index sync --account oatrice-dev --query 'has:attachment' --limit 50 --full
+"$BIN" index sync --account personal --query 'has:attachment' --limit 50 --full
 
 # Search the cache; Gmail-style from:/to:/subject:/after:/before: work
 "$BIN" gmail search --account all --local --query 'Canon EOS RP'
@@ -148,7 +148,7 @@ id.
 # Inspect the cache and attachments
 "$BIN" index status --account all
 "$BIN" index attachments --account all --name pdf
-"$BIN" index forget --account oatrice-dev
+"$BIN" index forget --account personal
 ```
 
 `index rebuild` rebuilds the full-text index from the cached rows when a search
@@ -206,7 +206,7 @@ Tools: `search_email`, `get_email`, `search_photos`, `accounts_status`,
 ```bash
 # 1. On a phone or browser: takeout.google.com -> select only "Google Photos" -> export
 # 2. Copy the .zip (or the extracted folder) to the host, then:
-"$BIN" photos index  --account oatrice-dev --source ~/takeout/takeout-1.zip
+"$BIN" photos index  --account personal --source ~/takeout/takeout-1.zip
 "$BIN" photos status --account all
 "$BIN" photos search --account all --camera "EOS RP" --ascending --limit 5
 "$BIN" photos search --account all --query "birthday" --from 2019-01-01 --to 2019-12-31
@@ -248,17 +248,17 @@ metadata (`files.list`) and, on an explicit request, downloads one file.
 ```bash
 # Add the Drive scope to one account. Existing Gmail-only accounts are never
 # widened: this is an opt-in re-consent for that alias only.
-"$BIN" auth login --account oatrice-dev --source drive
+"$BIN" auth login --account personal --source drive
 
 # Live search across accounts (name glob, MIME, modification date)
 "$BIN" drive search --account all --name '*.pdf' --from 2026-01-01 --to 2026-12-31
 
 # Cache metadata once, then search offline
-"$BIN" drive index  --account oatrice-dev --name '*.pdf' --max 2000
+"$BIN" drive index  --account personal --name '*.pdf' --max 2000
 "$BIN" drive search --account all --name 'invoice*' --local
 
 # Download one file to an explicit path (600); refuses to overwrite
-"$BIN" drive get --account oatrice-dev --id 1AbC... --export-to ~/tmp/invoice.pdf
+"$BIN" drive get --account personal --id 1AbC... --export-to ~/tmp/invoice.pdf
 ```
 
 The consent delta is exactly one scope, `drive.readonly`; `auth login` requests
@@ -291,7 +291,7 @@ moved; only `--check` touches the network.
 
 ```bash
 google-multi doctor                    # offline, ทุกบัญชี
-google-multi doctor --account oatrice  # บัญชีเดียว
+google-multi doctor --account demo  # บัญชีเดียว
 google-multi doctor --json             # สำหรับ agent
 google-multi doctor --check            # ตรวจ Gmail จริงแบบ read-only (OAuth/IMAP)
 ```

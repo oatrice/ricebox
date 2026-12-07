@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the same checks as .gitlab-ci.yml on a Mac, inside Docker.
+# Run the same checks as CI on a Mac, inside Docker.
 # Usage: scripts/mac/ci-local.sh
 # Env:   CI_IMAGE (default python:3.12-slim)
 set -euo pipefail

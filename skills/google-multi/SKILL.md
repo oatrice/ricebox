@@ -13,7 +13,7 @@ One CLI for "find that email or photo, and say which account it came from".
 live outside the repo: `~/.config/google-multi-agent/` (mode 600). Never print,
 copy, or commit a token, app password, or client secret.
 
-Accounts are aliases (`oatrice-dev`, `anirut-311`, `main`). The registry records
+Accounts are aliases (`personal`, `work`, `main`). The registry records
 one provider per alias (`gmail-oauth` preferred, `gmail-imap` fallback).
 
 ## Commands

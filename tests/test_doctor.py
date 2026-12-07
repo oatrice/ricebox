@@ -72,7 +72,7 @@ class DoctorFixture(unittest.TestCase):
     def write_registry(self, accounts: dict, version: int = 2) -> None:
         _write(self.accounts, json.dumps({"version": version, "accounts": accounts}))
 
-    def write_token(self, alias: str = "oatrice", mode: int = 0o600) -> None:
+    def write_token(self, alias: str = "demo", mode: int = 0o600) -> None:
         _write(
             self.tokens / f"{alias}.json",
             json.dumps(
@@ -91,7 +91,7 @@ class DoctorFixture(unittest.TestCase):
         return path
 
     def healthy(self) -> None:
-        self.write_registry({"oatrice": {"provider": "gmail-oauth", "email": "someone@example.com"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth", "email": "someone@example.com"}})
         self.write_token()
         self.write_client()
         self.write_mail_db()
@@ -123,7 +123,7 @@ class HealthyTests(DoctorFixture):
         self.assertTrue(report["healthy"])
         self.assertEqual(report["summary"]["fail"], 0)
         self.assertEqual(self.find(report, "registry")["status"], "ok")
-        self.assertEqual(self.find(report, "credential", "oatrice")["status"], "ok")
+        self.assertEqual(self.find(report, "credential", "demo")["status"], "ok")
         self.assertEqual(self.find(report, "client")["status"], "ok")
         self.assertEqual(self.find(report, "sqlite:mail")["status"], "ok")
         self.assertEqual(self.find(report, "data-dir")["status"], "ok")
@@ -140,7 +140,7 @@ class HealthyTests(DoctorFixture):
         self.assertFalse(any(c["id"] == "api" for c in report["checks"]))
 
     def test_missing_databases_warn_but_stay_healthy(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         self.write_client()
         report = self.run_checks()
@@ -162,10 +162,10 @@ class HealthyTests(DoctorFixture):
 
 class FailureTests(DoctorFixture):
     def test_missing_token_fails_with_remedy(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_client()
         report = self.run_checks()
-        cred = self.find(report, "credential", "oatrice")
+        cred = self.find(report, "credential", "demo")
         self.assertEqual(cred["status"], "fail")
         self.assertIn("auth login", cred["remedy"])
         self.assertFalse(report["healthy"])
@@ -173,12 +173,12 @@ class FailureTests(DoctorFixture):
     def test_wrong_credential_mode_fails(self):
         self.healthy()
         self.write_token(mode=0o644)
-        cred = self.find(self.run_checks(), "credential", "oatrice")
+        cred = self.find(self.run_checks(), "credential", "demo")
         self.assertEqual(cred["status"], "fail")
         self.assertIn("chmod 600", cred["remedy"])
 
     def test_missing_client_secret_fails_for_oauth(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         check = self.find(self.run_checks(), "client")
         self.assertEqual(check["status"], "fail")
@@ -238,7 +238,7 @@ class FailureTests(DoctorFixture):
         self.healthy()
         self.write_registry(
             {
-                "oatrice": {"provider": "gmail-oauth"},
+                "demo": {"provider": "gmail-oauth"},
                 "second": {"provider": "gmail-oauth"},
             }
         )
@@ -258,8 +258,8 @@ class CheckModeTests(DoctorFixture):
             return True, "อ่าน All Mail ได้"
 
         report = self.run_checks(check=True, probe=probe)
-        self.assertEqual(seen, ["oatrice"])
-        self.assertEqual(self.find(report, "api", "oatrice")["status"], "ok")
+        self.assertEqual(seen, ["demo"])
+        self.assertEqual(self.find(report, "api", "demo")["status"], "ok")
 
     def test_probe_exception_is_a_fail_not_a_crash(self):
         self.healthy()
@@ -268,7 +268,7 @@ class CheckModeTests(DoctorFixture):
             raise TimeoutError("imap timeout")
 
         report = self.run_checks(check=True, probe=boom)
-        api = self.find(report, "api", "oatrice")
+        api = self.find(report, "api", "demo")
         self.assertEqual(api["status"], "fail")
         self.assertIn("TimeoutError", api["detail"])
         self.assertFalse(report["healthy"])
@@ -276,7 +276,7 @@ class CheckModeTests(DoctorFixture):
     def test_check_mode_failure_is_a_fail(self):
         self.healthy()
         report = self.run_checks(check=True, probe=lambda alias: (False, "token หมดอายุ"))
-        api = self.find(report, "api", "oatrice")
+        api = self.find(report, "api", "demo")
         self.assertEqual(api["status"], "fail")
         self.assertIn("auth login", api["remedy"])
         self.assertFalse(report["healthy"])
@@ -311,10 +311,10 @@ class OutputTests(DoctorFixture):
         self.assertNotIn(CLIENT_SECRET, text)
 
     def test_json_output_on_failure_exits_one(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         out = io.StringIO()
         with redirect_stdout(out):
-            code = cli.main(["doctor", "--json", "--account", "oatrice"])
+            code = cli.main(["doctor", "--json", "--account", "demo"])
         self.assertEqual(code, 1)
         self.assertFalse(json.loads(out.getvalue())["healthy"])
 
@@ -454,7 +454,7 @@ class DoctorHardeningTests(DoctorFixture):
 
     def test_access_token_save_false_does_not_rewrite_the_token(self):
         self.healthy()
-        path = self.tokens / "oatrice.json"
+        path = self.tokens / "demo.json"
         path.write_text(
             json.dumps({"refresh_token": "R", "expiry": 0, "scope": READONLY_SCOPE}), encoding="utf-8"
         )
@@ -462,21 +462,21 @@ class DoctorHardeningTests(DoctorFixture):
         before = path.read_bytes()
         fresh = {"access_token": "new-access", "expires_in": 3600}
         with mock.patch.object(cli, "_post_token", return_value=fresh):
-            token = cli.access_token_for("oatrice", save=False)
+            token = cli.access_token_for("demo", save=False)
         self.assertEqual(token, "new-access")
         self.assertEqual(path.read_bytes(), before)
         with mock.patch.object(cli, "_post_token", return_value=fresh):
-            cli.access_token_for("oatrice", save=True)
+            cli.access_token_for("demo", save=True)
         self.assertIn("new-access", json.loads(path.read_text(encoding="utf-8"))["access_token"])
 
     def test_broken_client_json_fails(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         _write(self.client, "{not json")
         self.assertEqual(self.find(self.run_checks(), "client")["status"], "fail")
 
     def test_client_without_client_id_or_secret_fails(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         _write(self.client, json.dumps({"installed": {}}))
         check = self.find(self.run_checks(), "client")
@@ -484,7 +484,7 @@ class DoctorHardeningTests(DoctorFixture):
         self.assertIn("client_id", check["remedy"])
 
     def test_web_client_is_rejected(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         _write(
             self.client,
@@ -523,16 +523,16 @@ class DoctorHardeningTests(DoctorFixture):
 
     def test_raw_provider_value_is_not_echoed(self):
         secret = "SUPER-SECRET-PROVIDER-VALUE"
-        self.write_registry({"oatrice": {"provider": secret}})
+        self.write_registry({"demo": {"provider": secret}})
         out = io.StringIO()
         with redirect_stdout(out):
             cli.main(["doctor", "--json"])
         self.assertNotIn(secret, out.getvalue())
 
     def test_token_with_wider_scope_is_a_fail(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         _write(
-            self.tokens / "oatrice.json",
+            self.tokens / "demo.json",
             json.dumps(
                 {
                     "refresh_token": "R",
@@ -540,19 +540,19 @@ class DoctorHardeningTests(DoctorFixture):
                 }
             ),
         )
-        check = self.find(self.run_checks(), "credential", "oatrice")
+        check = self.find(self.run_checks(), "credential", "demo")
         self.assertEqual(check["status"], "fail")
         self.assertIn("auth login", check["remedy"])
 
     def test_token_without_scope_is_a_fail(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
-        _write(self.tokens / "oatrice.json", json.dumps({"refresh_token": "R"}))
-        check = self.find(self.run_checks(), "credential", "oatrice")
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
+        _write(self.tokens / "demo.json", json.dumps({"refresh_token": "R"}))
+        check = self.find(self.run_checks(), "credential", "demo")
         self.assertEqual(check["status"], "fail")
         self.assertIn("scope", check["detail"])
 
     def test_invalid_token_filename_is_reported(self):
-        self.write_registry({"oatrice": {"provider": "gmail-oauth"}})
+        self.write_registry({"demo": {"provider": "gmail-oauth"}})
         self.write_token()
         _write(self.tokens / "BadAlias.json", json.dumps({"refresh_token": TOKEN_SECRET}))
         report = self.run_checks()
